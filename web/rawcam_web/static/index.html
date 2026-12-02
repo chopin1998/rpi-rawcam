@@ -142,7 +142,7 @@
   <span id="streamPill" class="pill">—</span>
   <span id="hwPill" class="pill">—</span>
   <div class="spacer"></div>
-  <label style="color:var(--muted);font-size:13px;">Stream:</label>
+  <label id="streamModeLabel" style="color:var(--muted);font-size:13px;">Stream:</label>
   <select id="streamMode"></select>
   <button id="instantSnapBtn">Instant RAW12</button>
 </header>
@@ -355,7 +355,9 @@ function syncCapabilities(st) {
   const minH = st.min_roi_height || 304;
   const maxExpMs = Math.max(500, Math.floor((st.max_exposure_us || 7692000) / 1000));
   const maxGain = st.max_gain_db || 48;
-  const modes = st.available_stream_modes || ["h264", "lossless", "preview8"];
+  const allModes = st.available_stream_modes || ["h264", "mjpeg"];
+  // Web preview only exposes hardware compressed modes (H.264 / MJPEG)
+  const modes = allModes.filter(m => m === "h264" || m === "mjpeg");
   const bds = st.available_bit_depths || [12, 10];
   const sig = JSON.stringify([sw, sh, minW, minH, maxExpMs, maxGain, modes, bds]);
   if (sig === capsSig) return;
@@ -370,11 +372,21 @@ function syncCapabilities(st) {
   const modeLabels = {
     h264: "H.264 Hardware",
     mjpeg: "MJPEG Hardware",
-    lossless: "Lossless RAW (MJPEG view)",
-    preview8: "8-bit Preview",
   };
-  $("streamMode").innerHTML = modes.map(m => `<option value="${m}">${modeLabels[m] || m}</option>`).join("");
-  $("streamMode").value = st.stream_mode;
+  if (modes.length > 1) {
+    $("streamModeLabel").classList.remove("hidden");
+    $("streamMode").classList.remove("hidden");
+    $("streamMode").innerHTML = modes.map(m => `<option value="${m}">${modeLabels[m] || m}</option>`).join("");
+    if (modes.includes(st.stream_mode)) $("streamMode").value = st.stream_mode;
+  } else {
+    $("streamModeLabel").classList.add("hidden");
+    $("streamMode").classList.add("hidden");
+  }
+
+  // If camera was left in lossless/preview8 mode by desktop viewer, switch to compressed preview for Web
+  if (modes.length > 0 && !modes.includes(st.stream_mode)) {
+    apiCmd({ cmd: "set_stream_mode", mode: modes[0] }).catch(console.error);
+  }
 
   $("bitDepth").innerHTML = bds.map(b => `<option value="${b}">RAW${b}</option>`).join("");
   $("bitDepth").value = st.bit_depth;
