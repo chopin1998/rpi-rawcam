@@ -748,6 +748,99 @@ static bool lock_reconfiguration(Camera *cam, char *err, size_t err_sz) {
     return true;
 }
 
+static void probe_timing_caps_locked(Camera *cam) {
+    /* Dynamically discover sensor's minimum accepted REG_FRAMERATE (0.01 fps)
+     * and maximum hardware REG_EXP_TIME (us) while streaming is stopped. */
+    uint32_t max_fps_reg = 6000;
+    uint32_t saved_fps_reg = 3000;
+    uint32_t saved_exp_us = 10000;
+    uint32_t saved_gain_reg = 0;
+
+    if (!i2c_ctrl_read_u32(&cam->i2c, REG_MAX_FRAME_RATE, &max_fps_reg) || max_fps_reg < 10) {
+        max_fps_reg = 6000;
+    }
+    i2c_ctrl_read_u32(&cam->i2c, REG_FRAMERATE, &saved_fps_reg);
+    i2c_ctrl_read_u32(&cam->i2c, REG_ME_TIME, &saved_exp_us);
+    i2c_ctrl_read_u32(&cam->i2c, REG_MANUAL_GAIN, &saved_gain_reg);
+
+    /* Ensure we start from a known high framerate so rejected low writes are detectable */
+    uint32_t ref_fps = max_fps_reg >= 200 ? 200u : max_fps_reg;
+    i2c_ctrl_write_u32(&cam->i2c, REG_EXPOSURE_MODE, 2);
+    i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, 1000);
+    usleep(3000);
+    i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, ref_fps);
+    usleep(3000);
+
+    /* Binary search for lowest REG_FRAMERATE accepted by the sensor firmware */
+    uint32_t lo = 1;
+    uint32_t hi = ref_fps;
+    uint32_t best_min_fps = ref_fps;
+    while (lo <= hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, mid);
+        usleep(2000);
+        uint32_t rb = 0;
+        if (i2c_ctrl_read_u32(&cam->i2c, REG_FRAMERATE, &rb) && rb == mid) {
+            best_min_fps = mid;
+            if (mid == 1) break;
+            hi = mid - 1;
+        } else if (rb > 0 && rb < best_min_fps && rb >= mid) {
+            /* Firmware clamped mid up to its own floor */
+            best_min_fps = rb;
+            break;
+        } else {
+            /* Firmware rejected mid and kept previous value; restore ref_fps and search higher */
+            i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, ref_fps);
+            usleep(2000);
+            lo = mid + 1;
+        }
+    }
+
+    /* Measure actual hardware max exposure at best_min_fps */
+    i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, best_min_fps);
+    usleep(4000);
+    i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, 60000000u);
+    usleep(4000);
+    uint32_t max_exp = 0;
+    if (!i2c_ctrl_read_u32(&cam->i2c, REG_EXP_TIME, &max_exp) || max_exp < 10000u) {
+        max_exp = (uint32_t)(980000.0 / ((double)best_min_fps / 100.0));
+    }
+
+    /* Measure actual hardware min exposure */
+    i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, 1u);
+    usleep(3000);
+    uint32_t min_exp = 10u;
+    if (i2c_ctrl_read_u32(&cam->i2c, REG_EXP_TIME, &min_exp) && min_exp > 0 && min_exp < 5000u) {
+        cam->status.min_exposure_us = min_exp;
+    } else {
+        cam->status.min_exposure_us = 10u;
+    }
+
+    /* Probe max manual gain (0.1 dB units) */
+    i2c_ctrl_write_u32(&cam->i2c, REG_GAIN_MODE, 2);
+    i2c_ctrl_write_u32(&cam->i2c, REG_MANUAL_GAIN, 720u);
+    usleep(3000);
+    uint32_t max_gain_reg = 480u;
+    if (i2c_ctrl_read_u32(&cam->i2c, REG_CUR_GAIN, &max_gain_reg) && max_gain_reg >= 60u && max_gain_reg <= 720u) {
+        cam->status.max_gain_db = max_gain_reg / 10.0;
+    } else {
+        cam->status.max_gain_db = 48.0;
+    }
+
+    cam->min_fps_reg = best_min_fps;
+    cam->status.sensor_min_fps = best_min_fps / 100.0;
+    cam->status.sensor_max_fps = max_fps_reg / 100.0;
+    cam->status.max_exposure_us = max_exp;
+
+    /* Restore previous settings */
+    i2c_ctrl_write_u32(&cam->i2c, REG_MANUAL_GAIN, saved_gain_reg);
+    i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, saved_exp_us ? saved_exp_us : 10000u);
+    usleep(3000);
+    if (saved_fps_reg >= best_min_fps && saved_fps_reg <= max_fps_reg) {
+        i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, saved_fps_reg);
+    }
+}
+
 static bool apply_timing_locked(Camera *cam, uint32_t exp_us, double target_fps,
                                 bool *need_restart, char *err, size_t err_sz) {
     uint32_t max_reg, current_reg;
@@ -756,11 +849,20 @@ static bool apply_timing_locked(Camera *cam, uint32_t exp_us, double target_fps,
         snprintf(err, err_sz, "I2C frame rate read failed");
         return false;
     }
+    uint32_t min_reg = cam->min_fps_reg ? cam->min_fps_reg : 13u;
+    if (min_reg > max_reg) min_reg = max_reg;
     cam->status.sensor_max_fps = max_reg / 100.0;
-    double desired = clamp_dbl(target_fps, 0.1, cam->status.sensor_max_fps);
+    cam->status.sensor_min_fps = min_reg / 100.0;
+
+    uint32_t min_exp = cam->status.min_exposure_us ? cam->status.min_exposure_us : 10u;
+    uint32_t max_exp = cam->status.max_exposure_us ? cam->status.max_exposure_us : 7600000u;
+    exp_us = clamp_u32(exp_us, min_exp, max_exp);
+
+    double desired = clamp_dbl(target_fps, cam->status.sensor_min_fps, cam->status.sensor_max_fps);
     double exposure_limit = 980000.0 / (double)exp_us;
-    double effective = clamp_dbl(exposure_limit, 0.1, desired);
-    uint32_t rate = clamp_u32((uint32_t)llround(effective * 100.0), 10u, max_reg);
+    double effective = clamp_dbl(exposure_limit, cam->status.sensor_min_fps, desired);
+    /* Floor instead of round so frame period is strictly >= exposure + readout margin */
+    uint32_t rate = clamp_u32((uint32_t)floor(effective * 100.0), min_reg, max_reg);
     if (need_restart && cam->status.streaming && rate != current_reg) {
         *need_restart = true;
         return true;
@@ -1113,6 +1215,8 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
         return false;
     }
 
+    probe_timing_caps_locked(cam);
+
     if (!write_gain_locked(cam, cam->status.target_gain_db)) {
         snprintf(err, err_sz, "I2C write failed setting initial gain");
         return false;
@@ -1194,7 +1298,11 @@ void camera_get_status(Camera *cam, CameraStatus *out) {
 
 bool camera_set_exposure(Camera *cam, const char *mode, uint32_t exposure_us, char *err, size_t err_sz) {
     (void)mode;
-    if (exposure_us) exposure_us = clamp_u32(exposure_us, 10u, 10000000u);
+    if (exposure_us) {
+        uint32_t min_exp = cam->status.min_exposure_us ? cam->status.min_exposure_us : 10u;
+        uint32_t max_exp = cam->status.max_exposure_us ? cam->status.max_exposure_us : 7600000u;
+        exposure_us = clamp_u32(exposure_us, min_exp, max_exp);
+    }
     return update_timing(cam, exposure_us, 0, err, err_sz);
 }
 
@@ -1202,7 +1310,8 @@ bool camera_set_gain(Camera *cam, const char *mode, double gain_db, char *err, s
     (void)mode;
     if (!lock_reconfiguration(cam, err, err_sz)) return false;
     pthread_mutex_lock(&cam->ctrl_mu);
-    double clamped = clamp_dbl(gain_db, 0.0, 48.0);
+    double max_g = cam->status.max_gain_db > 0.0 ? cam->status.max_gain_db : 48.0;
+    double clamped = clamp_dbl(gain_db, 0.0, max_g);
     bool ok = write_gain_locked(cam, clamped);
     if (ok) cam->status.target_gain_db = clamped;
     else snprintf(err, err_sz, "I2C write failed while setting gain");
@@ -1229,6 +1338,7 @@ bool camera_set_format(Camera *cam, uint16_t bit_depth, uint32_t roi_x, uint32_t
     pthread_mutex_lock(&cam->ctrl_mu);
     bool ok = configure_pipeline_locked(cam, bit_depth, roi_x, roi_y, width, height, err, err_sz);
     if (ok) {
+        probe_timing_caps_locked(cam);
         ok = apply_timing_locked(cam, cam->status.target_exposure_us, cam->status.target_fps,
                                  NULL, err, err_sz);
         refresh_hw_telemetry_locked(cam);
@@ -1322,8 +1432,11 @@ bool camera_get_latest_raw_frame(Camera *cam, FrameBuffer *out) {
 bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
                               FrameBuffer *out, char *err, size_t err_sz) {
     if (!lock_reconfiguration(cam, err, err_sz)) return false;
-    exposure_us = clamp_u32(exposure_us, 100u, 10000000u);
-    gain_db = clamp_dbl(gain_db, 0.0, 48.0);
+    uint32_t min_exp = cam->status.min_exposure_us ? cam->status.min_exposure_us : 100u;
+    uint32_t max_exp = cam->status.max_exposure_us ? cam->status.max_exposure_us : 7600000u;
+    double   max_g   = cam->status.max_gain_db > 0.0 ? cam->status.max_gain_db : 48.0;
+    exposure_us = clamp_u32(exposure_us, min_exp, max_exp);
+    gain_db = clamp_dbl(gain_db, 0.0, max_g);
 
     bool was_running = atomic_load(&cam->running);
     if (was_running) camera_stop_capture(cam);
@@ -1349,8 +1462,10 @@ bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
         pthread_mutex_unlock(&cam->ctrl_mu);
         goto restore;
     }
+    uint32_t min_fps_reg = cam->min_fps_reg ? cam->min_fps_reg : 13u;
+    if (min_fps_reg > max_fps_reg) min_fps_reg = max_fps_reg;
     double exp_fps = 980000.0 / (double)exposure_us;
-    uint32_t fps_reg = clamp_u32((uint32_t)llround(exp_fps * 100.0), 10u, max_fps_reg);
+    uint32_t fps_reg = clamp_u32((uint32_t)floor(exp_fps * 100.0), min_fps_reg, max_fps_reg);
 
     bool i2c_ok =
         i2c_ctrl_write_u32(&cam->i2c, REG_EXPOSURE_MODE, 2) &&

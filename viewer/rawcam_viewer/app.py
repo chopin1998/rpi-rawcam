@@ -1503,13 +1503,26 @@ class MainWindow(QMainWindow):
         if not bds:
             bds = (12, 10)
 
-        sig = (sw, sh, min_w, min_h, bds)
+        min_exp_us = max(10, int(st.get("min_exposure_us", 50)))
+        max_exp_us = max(500000, int(st.get("max_exposure_us", 10000000)))
+        max_gain_db = max(1.0, float(st.get("max_gain_db", 48.0)))
+
+        sig = (sw, sh, min_w, min_h, bds, min_exp_us, max_exp_us, round(max_gain_db, 1))
         if sig == self._sensor_caps_sig:
             return
         self._sensor_caps_sig = sig
 
         prev_updating = self._updating_ui
         self._updating_ui = True
+        min_exp_ms = max(0.01, min_exp_us / 1000.0)
+        max_exp_ms = max(500.0, float(int(max_exp_us // 1000)))
+        self.exp_ms_spin.setRange(min_exp_ms, min(500.0, max_exp_ms))
+        self.long_exp_spin.setRange(500.0, max_exp_ms)
+        self.gain_spin.setRange(0.0, max_gain_db)
+        self.long_gain_spin.setRange(0.0, max_gain_db)
+        self.gain_slider.setRange(0, int(round(max_gain_db * 10.0)))
+        self.long_shot_lbl.setText(f"12-bit still (500–{int(max_exp_ms)} ms HW max)")
+
         self.roi_x_spin.setRange(0, max(0, sw - min_w))
         self.roi_y_spin.setRange(0, max(0, sh - min_h))
         self.roi_w_spin.setRange(min_w, sw)

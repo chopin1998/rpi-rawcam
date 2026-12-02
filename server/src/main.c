@@ -104,9 +104,10 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
         "\"available_bit_depths\":%s,"
         "\"bit_depth\":%u,\"roi_x\":%u,\"roi_y\":%u,\"width\":%u,\"height\":%u,\"stride\":%u,"
         "\"stream_mode\":\"%s\",\"available_stream_modes\":%s,\"exposure_mode\":\"%s\","
+        "\"min_exposure_us\":%u,\"max_exposure_us\":%u,"
         "\"target_exposure_us\":%u,\"actual_exposure_us\":%u,"
-        "\"gain_mode\":\"%s\",\"target_gain_db\":%.2f,\"actual_gain_db\":%.2f,"
-        "\"target_fps\":%.2f,\"effective_fps\":%.2f,\"sensor_max_fps\":%.2f,\"measured_fps\":%.2f,"
+        "\"gain_mode\":\"%s\",\"max_gain_db\":%.2f,\"target_gain_db\":%.2f,\"actual_gain_db\":%.2f,"
+        "\"target_fps\":%.2f,\"effective_fps\":%.2f,\"sensor_min_fps\":%.2f,\"sensor_max_fps\":%.2f,\"measured_fps\":%.2f,"
         "\"fps_clamped_by_exposure\":%s,"
         "\"frame_seq\":%llu,\"dropped_frames\":%llu,\"streaming\":%s,"
         "\"camera_recovery\":\"%s\",\"recovery_attempts\":%llu,\"recovery_error\":\"%s\"}}\n",
@@ -117,9 +118,10 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
         bdepths,
         s->bit_depth, s->roi_x, s->roi_y, s->width, s->height, s->stride,
         s->stream_mode, modes, s->exposure_mode,
+        s->min_exposure_us, s->max_exposure_us,
         s->target_exposure_us, s->actual_exposure_us,
-        s->gain_mode, s->target_gain_db, s->actual_gain_db,
-        s->target_fps, s->effective_fps, s->sensor_max_fps, s->measured_fps,
+        s->gain_mode, s->max_gain_db, s->target_gain_db, s->actual_gain_db,
+        s->target_fps, s->effective_fps, s->sensor_min_fps, s->sensor_max_fps, s->measured_fps,
         s->fps_clamped_by_exposure ? "true" : "false",
         (unsigned long long)s->frame_seq, (unsigned long long)s->dropped_frames,
         s->streaming ? "true" : "false",

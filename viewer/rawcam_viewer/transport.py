@@ -54,7 +54,8 @@ def grab_long_shot(
     req = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.settimeout(exposure_us / 1_000_000.0 + max(timeout, 6.0))
+        # Allow up to 2 full integration periods (in case frame 0 is a flush frame) + margin
+        sock.settimeout(2.0 * (exposure_us / 1_000_000.0) + max(timeout, 6.0))
         sock.sendall(req)
         prefix = _recv_exact(sock, 4)
         if prefix == b"ERR ":

@@ -65,15 +65,19 @@ typedef struct {
     bool     mjpeg_supported;
 
     char     exposure_mode[16];
+    uint32_t min_exposure_us;
+    uint32_t max_exposure_us;
     uint32_t target_exposure_us;
     uint32_t actual_exposure_us;
 
     char     gain_mode[16];
+    double   max_gain_db;
     double   target_gain_db;
     double   actual_gain_db;
 
     double   target_fps;
     double   effective_fps;
+    double   sensor_min_fps;
     double   sensor_max_fps;
     double   measured_fps;
     bool     fps_clamped_by_exposure;
@@ -110,6 +114,7 @@ typedef struct {
 
     CamMmapBuf     buffers[CAM_MAX_MMAP_BUFS];
     uint32_t       buf_count;
+    uint32_t       min_fps_reg;
 
     pthread_mutex_t reconfig_mu;
     pthread_mutex_t ctrl_mu;
