@@ -771,40 +771,40 @@ static void probe_timing_caps_locked(Camera *cam) {
     i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, ref_fps);
     usleep(3000);
 
-    /* Binary search for lowest REG_FRAMERATE accepted by the sensor firmware */
+    /* Binary search for lowest REG_FRAMERATE that BOTH sticks AND achieves full integration.
+     * Some firmwares accept a lower REG_FRAMERATE value (e.g. 12 = 0.12 fps) but silently
+     * cap/revert actual REG_EXP_TIME; verifying REG_EXP_TIME catches that reliably. */
     uint32_t lo = 1;
     uint32_t hi = ref_fps;
     uint32_t best_min_fps = ref_fps;
+    uint32_t best_max_exp = (uint32_t)(980000.0 / ((double)ref_fps / 100.0));
     while (lo <= hi) {
         uint32_t mid = lo + (hi - lo) / 2;
+        uint32_t period_us = (uint32_t)(1000000.0 / ((double)mid / 100.0));
+        uint32_t min_expected_us = (uint32_t)(period_us * 0.90);
+
         i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, mid);
-        usleep(2000);
-        uint32_t rb = 0;
-        if (i2c_ctrl_read_u32(&cam->i2c, REG_FRAMERATE, &rb) && rb == mid) {
+        usleep(4000);
+        i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, period_us);
+        usleep(4000);
+
+        uint32_t rb_fps = 0, rb_exp = 0;
+        bool ok_fps = i2c_ctrl_read_u32(&cam->i2c, REG_FRAMERATE, &rb_fps) && rb_fps == mid;
+        bool ok_exp = i2c_ctrl_read_u32(&cam->i2c, REG_EXP_TIME, &rb_exp) && rb_exp >= min_expected_us;
+        if (ok_fps && ok_exp) {
             best_min_fps = mid;
+            best_max_exp = rb_exp;
             if (mid == 1) break;
             hi = mid - 1;
-        } else if (rb > 0 && rb < best_min_fps && rb >= mid) {
-            /* Firmware clamped mid up to its own floor */
-            best_min_fps = rb;
-            break;
         } else {
-            /* Firmware rejected mid and kept previous value; restore ref_fps and search higher */
+            i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, 1000u);
+            usleep(3000);
             i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, ref_fps);
-            usleep(2000);
+            usleep(3000);
             lo = mid + 1;
         }
     }
-
-    /* Measure actual hardware max exposure at best_min_fps */
-    i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, best_min_fps);
-    usleep(4000);
-    i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, 60000000u);
-    usleep(4000);
-    uint32_t max_exp = 0;
-    if (!i2c_ctrl_read_u32(&cam->i2c, REG_EXP_TIME, &max_exp) || max_exp < 10000u) {
-        max_exp = (uint32_t)(980000.0 / ((double)best_min_fps / 100.0));
-    }
+    uint32_t max_exp = best_max_exp;
 
     /* Measure actual hardware min exposure */
     i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, 1u);
