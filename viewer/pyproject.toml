@@ -1,16 +1,24 @@
 [project]
 name = "rawcam-viewer"
 version = "0.1.0"
-description = "GPU-accelerated PySide6 viewer and controller for Raspberry Pi RAW10/12 camera service"
-dependencies = [
+description = "Desktop viewer and command-line client for the rawcamd RAW10/12 camera service"
+dependencies = ["numpy", "Pillow"]
+
+[project.optional-dependencies]
+gui = [
     "PySide6",
     "PyOpenGL",
-    "numpy",
-    "Pillow",
     "av",
 ]
 
+[dependency-groups]
+gui = ["rawcam-viewer[gui]"]
+
+[tool.uv]
+default-groups = ["gui"]
+
 [project.scripts]
+rawcam = "rawcam_viewer.cli:run"
 rawcam-viewer = "rawcam_viewer.app:main"
 
 [build-system]

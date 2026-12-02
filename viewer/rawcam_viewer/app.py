@@ -9,9 +9,10 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import numpy as np
-from PySide6.QtCore import QPoint, QSettings, QSize, Qt, QTimer, Slot
+from PySide6.QtCore import QPoint, QSettings, QSignalBlocker, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import QCursor, QKeySequence, QShortcut, QSurfaceFormat
 from PySide6.QtWidgets import (
     QApplication,
@@ -310,6 +311,12 @@ class PreviewArea(QWidget):
 
 
 class MainWindow(QMainWindow):
+    _FORMAT_FIELDS = ("bit_depth", "roi_x", "roi_y", "width", "height")
+    _CAMERA_FIELDS = (
+        "platform", "camera_model", *_FORMAT_FIELDS,
+        "target_exposure_us", "target_gain_db", "target_fps", "stream_mode",
+    )
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("RAWCam Viewer (GPU Accelerated)")
@@ -329,6 +336,10 @@ class MainWindow(QMainWindow):
         self._layout_frame_size = None
         self._shown_once: bool = False
         self._last_status: dict[str, Any] = {}
+        self._camera_profile_key: str | None = None
+        self._recovery_state: str | None = None
+        self._recovery_attempts = 0
+        self._pending_snapshot: tuple[int, float] | None = None
         self._updating_ui = False
 
         # One-shot Spot Auto state machine
@@ -340,6 +351,7 @@ class MainWindow(QMainWindow):
 
         self._settings = QSettings("rawcam", "viewer")
         self._build_ui()
+        self._restore_preferences()
         self._set_font_size(self._settings.value("fontPoints", 11, type=int))
         self._fit_default_window_size()
         # KWin consumes its configured resize shortcut before Qt sees the key.
@@ -375,6 +387,99 @@ class MainWindow(QMainWindow):
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(1000)
         self._poll_timer.timeout.connect(self._poll_status)
+
+    def _preference_widgets(self) -> dict[str, QLineEdit | QSpinBox | QDoubleSpinBox | QComboBox]:
+        return {
+            "connection/host": self.host_edit,
+            "connection/controlPort": self.ctrl_port_spin,
+            "connection/streamPort": self.stream_port_spin,
+            "longShot/exposureMs": self.long_exp_spin,
+            "longShot/gainDb": self.long_gain_spin,
+            "spotAuto/target": self.spot_target_combo,
+            "spotAuto/percent": self.spot_pct_spin,
+            "spotAuto/radius": self.spot_rad_spin,
+            "display/gamma": self.gamma_spin,
+            "display/colormap": self.cmap_combo,
+        }
+
+    def _restore_preferences(self) -> None:
+        for key, widget in self._preference_widgets().items():
+            if isinstance(widget, QLineEdit):
+                widget.setText(self._settings.value(key, widget.text(), type=str))
+            elif isinstance(widget, QComboBox):
+                current = widget.currentData()
+                index = widget.findData(self._settings.value(key, current, type=type(current)))
+                if index >= 0:
+                    widget.setCurrentIndex(index)
+            else:
+                default = widget.value()
+                widget.setValue(self._settings.value(key, default, type=type(default)))
+        self._restore_stretch(self.white_spin.maximum())
+
+    def _save_preferences(self) -> None:
+        for key, widget in self._preference_widgets().items():
+            if isinstance(widget, QLineEdit):
+                value = widget.text().strip()
+            elif isinstance(widget, QComboBox):
+                value = widget.currentData()
+            else:
+                value = widget.value()
+            self._settings.setValue(key, value)
+        self._save_stretch()
+        self._settings.sync()
+
+    def _save_stretch(self) -> None:
+        key = f"display/levels/{self.white_spin.maximum()}"
+        self._settings.setValue(f"{key}/black", self.black_spin.value())
+        self._settings.setValue(f"{key}/white", self.white_spin.value())
+
+    def _restore_stretch(self, max_value: int) -> None:
+        key = f"display/levels/{max_value}"
+        self._updating_ui = True
+        self.black_spin.setMaximum(max(max_value - 1, 1))
+        self.white_spin.setMaximum(max_value)
+        self.black_spin.setValue(self._settings.value(f"{key}/black", 0, type=int))
+        self.white_spin.setValue(self._settings.value(f"{key}/white", max_value, type=int))
+        self._updating_ui = False
+        self._update_display_params()
+
+    def _sync_display_range(self, max_value: int) -> None:
+        if max_value != self.white_spin.maximum():
+            self._save_stretch()
+            self._restore_stretch(max_value)
+
+    def _restore_camera_profile(self, worker: ControlWorker, status: dict[str, Any], key: str) -> None:
+        saved = self._settings.value(key, {})
+        if not isinstance(saved, dict) or any(
+            saved.get(field) != status.get(field) for field in ("platform", "camera_model")
+        ):
+            return
+
+        capture_format = {field: saved.get(field) for field in self._FORMAT_FIELDS}
+        depth, x, y, width, height = capture_format.values()
+        if (
+            all(isinstance(value, int) for value in capture_format.values())
+            and self.bit_depth_combo.findData(depth) >= 0
+            and 0 <= x <= self.roi_x_spin.maximum()
+            and 0 <= y <= self.roi_y_spin.maximum()
+            and self.roi_w_spin.minimum() <= width <= self.roi_w_spin.maximum() - x
+            and self.roi_h_spin.minimum() <= height <= self.roi_h_spin.maximum() - y
+            and any(status.get(field) != value for field, value in capture_format.items())
+        ):
+            worker.enqueue({"cmd": "set_format", **capture_format}, sync_inputs=True)
+
+        for command, field, saved_field, minimum, maximum in (
+            ("set_exposure", "exposure_us", "target_exposure_us", 10, 10_000_000),
+            ("set_gain", "gain_db", "target_gain_db", 0, 48),
+            ("set_fps", "target_fps", "target_fps", 0.1, 240),
+        ):
+            value = saved.get(saved_field)
+            if isinstance(value, (float, int)) and minimum <= value <= maximum and value != status.get(saved_field):
+                worker.enqueue({"cmd": command, field: value}, sync_inputs=True)
+
+        mode = saved.get("stream_mode")
+        if mode in self._available_stream_modes and mode != status.get("stream_mode"):
+            worker.enqueue({"cmd": "set_stream_mode", "mode": mode}, sync_inputs=True)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -450,8 +555,14 @@ class MainWindow(QMainWindow):
 
         self.save_btn = QPushButton("Snap 12-bit Lossless")
         self.save_btn.setToolTip("Fetches a genuine full-resolution 10/12-bit lossless RAW frame from RPi (port 5602)")
-        self.save_btn.clicked.connect(self._save_current_frame)
+        self.save_btn.clicked.connect(lambda: self._save_current_frame())
         view_bar.addWidget(self.save_btn)
+
+        self.reset_camera_btn = QPushButton("Reset Camera")
+        self.reset_camera_btn.setToolTip("Restart the remote camera module and restore the live settings")
+        self.reset_camera_btn.setEnabled(False)
+        self.reset_camera_btn.clicked.connect(self._reset_camera)
+        view_bar.addWidget(self.reset_camera_btn)
 
         view_bar.addStretch()
         self.fit_btn = QPushButton("Fit")
@@ -666,10 +777,12 @@ class MainWindow(QMainWindow):
         self.bit_depth_combo.addItem("RAW12", 12)
         self.bit_depth_combo.addItem("RAW10", 10)
         self.roi_preset_combo = QComboBox()
+        self.roi_preset_combo.setPlaceholderText("Custom ROI")
         self.roi_preset_combo.addItem("Full (1944×1096)", (0, 0, 1944, 1096))
         self.roi_preset_combo.addItem("1080p (1920×1080)", (8, 8, 1920, 1080))
         self.roi_preset_combo.addItem("720p (1280×720)", (328, 188, 1280, 720))
         self.roi_preset_combo.addItem("VGA (640×480)", (648, 308, 640, 480))
+        self.roi_preset_combo.setCurrentIndex(0)
         self.roi_preset_combo.currentIndexChanged.connect(self._apply_roi_preset)
         fmt_top.addWidget(self.bit_depth_combo)
         fmt_top.addWidget(self.roi_preset_combo, stretch=1)
@@ -763,8 +876,11 @@ class MainWindow(QMainWindow):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_lbl = QLabel("Disconnected")
+        self.recovery_lbl = QLabel("")
+        self.recovery_lbl.hide()
         self.stats_lbl = QLabel("")
         self.status_bar.addWidget(self.status_lbl, stretch=1)
+        self.status_bar.addPermanentWidget(self.recovery_lbl)
         self.status_bar.addPermanentWidget(self.stats_lbl)
         self.status_bar.setSizeGripEnabled(False)
         # Wayland clients cannot position a top-level window. Only expose edges
@@ -996,16 +1112,18 @@ class MainWindow(QMainWindow):
         try:
             st = self._ctrl.connect(host, cport)
         except Exception as exc:
+            self._ctrl.close()
             QMessageBox.critical(self, "Connection Error", f"Failed to connect to {host}:{cport}\n\n{exc}")
             return
 
         self._layout_frame_size = None
         self._apply_status_to_ui(st, sync_inputs=True)
-        self._reset_stretch()
+        self._camera_profile_key = f"cameras/{quote(host.lower(), safe='')}/{cport}"
 
         self._ctrl_worker = ControlWorker(self._ctrl, self)
         self._ctrl_worker.status_received.connect(self._apply_status_to_ui)
         self._ctrl_worker.error_occurred.connect(lambda msg: self.status_lbl.setText(f"Control error: {msg}"))
+        self._restore_camera_profile(self._ctrl_worker, st, self._camera_profile_key)
         self._ctrl_worker.start()
 
         self._stream = StreamReceiver(host, sport, self)
@@ -1024,6 +1142,20 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText(f"Connected to {host} — {st.get('camera_model', 'RAWCam')} ({meta})")
 
     def _disconnect(self) -> None:
+        if self._camera_profile_key is not None:
+            self._settings.setValue(
+                self._camera_profile_key,
+                {field: self._last_status[field] for field in self._CAMERA_FIELDS if field in self._last_status},
+            )
+            self._camera_profile_key = None
+        self._pending_snapshot = None
+        self._recovery_state = None
+        self._recovery_attempts = 0
+        self.recovery_lbl.clear()
+        self.recovery_lbl.hide()
+        self.reset_camera_btn.setEnabled(False)
+        self.save_btn.setEnabled(True)
+        self.long_shot_btn.setEnabled(True)
         self._spot_job = None
         self._showing_still = False
         self._still_frame = None
@@ -1044,8 +1176,51 @@ class MainWindow(QMainWindow):
         self.stats_lbl.setText("")
 
     def _on_stream_lost(self, msg: str) -> None:
-        self.status_lbl.setText(f"Stream lost: {msg}")
         self._disconnect()
+        self.status_lbl.setText(f"Stream lost: {msg}")
+
+    def _reset_camera(self) -> None:
+        if self._ctrl_worker is None or self._recovery_state not in ("ok", "failed"):
+            return
+        self._show_recovery_status({**self._last_status, "camera_recovery": "pending"})
+        self._ctrl_worker.enqueue({"cmd": "reset_camera"})
+
+    def _show_recovery_status(self, st: dict[str, Any]) -> None:
+        state = st.get("camera_recovery")
+        attempts = st.get("recovery_attempts", 0)
+        busy = state in ("pending", "recovering")
+        failed = state == "failed"
+        connected = self._ctrl.connected
+        self.reset_camera_btn.setEnabled(connected and state in ("ok", "failed"))
+        self.save_btn.setEnabled(not (busy or failed or self._pending_snapshot) or self._showing_still)
+        taking_long_shot = self._long_shot_worker is not None and self._long_shot_worker.isRunning()
+        self.long_shot_btn.setEnabled(not (busy or failed or taking_long_shot))
+
+        if busy:
+            self._spot_job = None
+            self.recovery_lbl.setText("Recovering camera…")
+        elif failed:
+            reason = st.get("recovery_error") or "No frames after reset"
+            self.recovery_lbl.setText(f"Camera recovery failed: {reason}")
+        elif state == "ok" and self._recovery_state is not None and (
+            self._recovery_state == "recovering" or attempts > self._recovery_attempts
+        ):
+            self.recovery_lbl.setText("Camera recovered")
+        self.recovery_lbl.setVisible(bool(self.recovery_lbl.text()) and state is not None)
+        self._recovery_state = state
+        self._recovery_attempts = attempts
+
+        if self._pending_snapshot is not None:
+            seq, deadline = self._pending_snapshot
+            if failed or time.monotonic() >= deadline:
+                self._pending_snapshot = None
+                self.status_lbl.setText(f"Snapshot failed: {st.get('recovery_error') or 'No fresh camera frame'}")
+                self.save_btn.setEnabled(not (busy or failed))
+            elif state == "ok" and st.get("frame_seq", 0) > seq:
+                self._pending_snapshot = None
+                self.save_btn.setEnabled(True)
+                worker = self._ctrl_worker
+                QTimer.singleShot(0, lambda: self._ctrl_worker is worker and self._save_current_frame(retry=False))
 
     def _on_frame_available(self) -> None:
         if self._stream is None:
@@ -1056,24 +1231,16 @@ class MainWindow(QMainWindow):
         if self._showing_still:
             # Keep displaying the captured long-exposure still until user clicks Resume Live
             return
-        prev_fmt = self._latest_frame.header.pixel_format if self._latest_frame else None
         self._latest_frame = frame
-        if prev_fmt != frame.header.pixel_format:
-            # Adjust default white ceiling when switching between RAW12 / RAW10 / 8-bit preview
-            max_v = frame.header.max_value
-            self._updating_ui = True
-            self.white_spin.setMaximum(max_v)
-            self.black_spin.setMaximum(max(max_v - 1, 1))
-            self.white_spin.setValue(max_v)
-            self.black_spin.setValue(0)
-            self._updating_ui = False
-            self._update_display_params()
+        self._sync_display_range(frame.header.max_value)
         self._display_frame(frame)
         if self._spot_job is not None:
             self._step_spot_auto(frame)
 
     # --- Long Exposure Single Shot (> 500 ms) ---
     def _trigger_long_shot(self) -> None:
+        if self._recovery_state in ("pending", "recovering", "failed"):
+            return
         if not self._ctrl.connected:
             QMessageBox.information(self, "Single Shot", "Connect to the camera first.")
             return
@@ -1103,14 +1270,7 @@ class MainWindow(QMainWindow):
         self._latest_frame = frame
         self.resume_live_btn.setEnabled(True)
 
-        max_v = frame.header.max_value
-        self._updating_ui = True
-        self.white_spin.setMaximum(max_v)
-        self.black_spin.setMaximum(max(max_v - 1, 1))
-        self.white_spin.setValue(max_v)
-        self.black_spin.setValue(0)
-        self._updating_ui = False
-        self._update_display_params()
+        self._sync_display_range(frame.header.max_value)
 
         self._display_frame(frame)
         exp_ms = frame.header.exposure_us / 1000.0
@@ -1417,6 +1577,7 @@ class MainWindow(QMainWindow):
 
     def _apply_status_to_ui(self, st: dict[str, Any], sync_inputs: bool) -> None:
         self._last_status = st
+        self._show_recovery_status(st)
         act_exp_us = st.get("actual_exposure_us", 0)
         self.actual_exp_lbl.setText(f"HW: {act_exp_us / 1000.0:.2f} ms")
         self.actual_gain_lbl.setText(f"HW: {st.get('actual_gain_db', 0.0):.1f} dB")
@@ -1436,7 +1597,8 @@ class MainWindow(QMainWindow):
             self.fps_clamp_lbl.setText("")
             self.fps_clamp_lbl.setVisible(False)
 
-        self.fps_slider.setMaximum(max(1, int(round(max_fps))))
+        with QSignalBlocker(self.fps_slider):
+            self.fps_slider.setMaximum(max(1, int(round(max_fps))))
 
         self._sync_sensor_capabilities(st)
 
@@ -1468,10 +1630,12 @@ class MainWindow(QMainWindow):
             idx = self.bit_depth_combo.findData(st.get("bit_depth", 12))
             if idx >= 0:
                 self.bit_depth_combo.setCurrentIndex(idx)
-            self.roi_x_spin.setValue(int(st.get("roi_x", 0)))
-            self.roi_y_spin.setValue(int(st.get("roi_y", 0)))
-            self.roi_w_spin.setValue(int(st.get("width", 1944)))
-            self.roi_h_spin.setValue(int(st.get("height", 1096)))
+            roi = (st.get("roi_x", 0), st.get("roi_y", 0),
+                   st.get("width", 1944), st.get("height", 1096))
+            for spin, value in zip((self.roi_x_spin, self.roi_y_spin, self.roi_w_spin, self.roi_h_spin), roi):
+                spin.setValue(int(value))
+            with QSignalBlocker(self.roi_preset_combo):
+                self.roi_preset_combo.setCurrentIndex(self.roi_preset_combo.findData(roi))
 
             idx = self.stream_mode_combo.findData(st.get("stream_mode", "lossless"))
             if idx >= 0:
@@ -1515,7 +1679,7 @@ class MainWindow(QMainWindow):
         self._updating_ui = False
         self._update_display_params()
 
-    def _save_current_frame(self) -> None:
+    def _save_current_frame(self, *, retry: bool = True) -> None:
         if self._showing_still and self._still_frame is not None:
             frame = self._still_frame
         else:
@@ -1529,6 +1693,11 @@ class MainWindow(QMainWindow):
                 QApplication.processEvents()
                 frame = grab_lossless_snapshot(host, snap_port, timeout=5.0)
             except Exception as exc:
+                if retry and self._recovery_state in ("ok", "pending", "recovering"):
+                    self._pending_snapshot = (self._last_status.get("frame_seq", 0), time.monotonic() + 80)
+                    self.save_btn.setEnabled(False)
+                    self.status_lbl.setText("Snapshot waiting for a fresh camera frame…")
+                    return
                 QMessageBox.critical(self, "Snapshot Error", f"Failed to grab lossless RAW frame:\n{exc}")
                 return
 
@@ -1556,6 +1725,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.shortcut_resize.hide()
         self._disconnect()
+        self._save_preferences()
         super().closeEvent(event)
 
 

@@ -404,7 +404,8 @@ static bool cam_dqbuf(const Camera *cam, uint32_t *out_index, uint32_t *out_byte
     }
     if (xioctl(cam->video_fd, VIDIOC_DQBUF, &buf) < 0) return false;
     *out_index = buf.index;
-    *out_bytesused = (cam->backend == CAM_BACKEND_RKISP1) ? pl.bytesused : buf.bytesused;
+    *out_bytesused = buf.flags & V4L2_BUF_FLAG_ERROR ? 0 :
+                     (cam->backend == CAM_BACKEND_RKISP1 ? pl.bytesused : buf.bytesused);
     return true;
 }
 
@@ -726,6 +727,27 @@ static bool write_gain_locked(Camera *cam, double gain_db) {
            i2c_ctrl_write_u32(&cam->i2c, REG_MANUAL_GAIN, (uint32_t)llround(gain_db * 10.0));
 }
 
+static bool lock_reconfiguration(Camera *cam, char *err, size_t err_sz) {
+    pthread_mutex_lock(&cam->ctrl_mu);
+    bool busy = cam->status.recovery == CAM_RECOVERY_RUNNING || cam->status.recovery == CAM_RECOVERY_PENDING;
+    bool failed = cam->status.recovery == CAM_RECOVERY_FAILED;
+    pthread_mutex_unlock(&cam->ctrl_mu);
+    if (busy || failed) {
+        snprintf(err, err_sz, "%s", busy ? "Camera recovery in progress" : "Camera needs a reset");
+        return false;
+    }
+    pthread_mutex_lock(&cam->reconfig_mu);
+    pthread_mutex_lock(&cam->ctrl_mu);
+    busy = cam->status.recovery != CAM_RECOVERY_OK;
+    pthread_mutex_unlock(&cam->ctrl_mu);
+    if (busy) {
+        pthread_mutex_unlock(&cam->reconfig_mu);
+        snprintf(err, err_sz, "Camera reset is pending or required");
+        return false;
+    }
+    return true;
+}
+
 static bool apply_timing_locked(Camera *cam, uint32_t exp_us, double target_fps,
                                 bool *need_restart, char *err, size_t err_sz) {
     uint32_t max_reg, current_reg;
@@ -766,7 +788,7 @@ write_failed:
 }
 
 static bool update_timing(Camera *cam, uint32_t exp_us, double fps, char *err, size_t err_sz) {
-    pthread_mutex_lock(&cam->reconfig_mu);
+    if (!lock_reconfiguration(cam, err, err_sz)) return false;
     pthread_mutex_lock(&cam->ctrl_mu);
     uint32_t old_exp = cam->status.target_exposure_us;
     double old_fps = cam->status.target_fps;
@@ -802,6 +824,17 @@ static bool update_timing(Camera *cam, uint32_t exp_us, double fps, char *err, s
 
 /* ---------------- Capture thread ---------------- */
 
+static void publish_frame(Camera *cam, const FrameHeader *hdr, const void *data) {
+    pthread_mutex_lock(&cam->frame_mu);
+    if (bytebuf_assign(&cam->latest_frame.data, data, hdr->payload_size)) {
+        cam->latest_frame.header = *hdr;
+        cam->latest_seq = hdr->frame_seq;
+        atomic_store(&cam->last_stream_frame_ns, monotonic_ns());
+        pthread_cond_broadcast(&cam->frame_cv);
+    }
+    pthread_mutex_unlock(&cam->frame_mu);
+}
+
 static void *capture_loop(void *arg) {
     Camera *cam = (Camera *)arg;
     uint64_t fps_frames = 0;
@@ -822,6 +855,11 @@ static void *capture_loop(void *arg) {
         if (!cam_dqbuf(cam, &buf_idx, &bytesused)) {
             if (errno == EAGAIN) continue;
             break;
+        }
+        if (buf_idx >= cam->buf_count) break;
+        if (!bytesused || bytesused > cam->buffers[buf_idx].length) {
+            if (!cam_qbuf(cam, buf_idx)) break;
+            continue;
         }
 
         const uint8_t *src = (const uint8_t *)cam->buffers[buf_idx].start;
@@ -892,12 +930,7 @@ static void *capture_loop(void *arg) {
 
         if (mode_id == 0) {
             /* Lossless RAW (MIPI packed on Unicam, standard uint16 LE on RKISP1) */
-            pthread_mutex_lock(&cam->frame_mu);
-            cam->latest_frame.header = raw_hdr;
-            bytebuf_assign(&cam->latest_frame.data, lossless_ptr, raw_payload_size);
-            cam->latest_seq = seq;
-            pthread_cond_broadcast(&cam->frame_cv);
-            pthread_mutex_unlock(&cam->frame_mu);
+            publish_frame(cam, &raw_hdr, lossless_ptr);
         } else if (mode_id == 1) {
             /* Uncompressed 8-bit preview */
             FrameHeader hdr = raw_hdr;
@@ -914,12 +947,7 @@ static void *capture_loop(void *arg) {
                 } else {
                     extract_y12p_to_y8_strided(src, stride, work_buf.data, w, w, h, 0);
                 }
-                pthread_mutex_lock(&cam->frame_mu);
-                cam->latest_frame.header = hdr;
-                bytebuf_assign(&cam->latest_frame.data, work_buf.data, work_buf.size);
-                cam->latest_seq = seq;
-                pthread_cond_broadcast(&cam->frame_cv);
-                pthread_mutex_unlock(&cam->frame_mu);
+                publish_frame(cam, &hdr, work_buf.data);
             }
         } else if (mode_id == 2 && cam->h264_enc.streaming) {
             /* Hardware H.264 encode via /dev/video11 (RPi) */
@@ -941,12 +969,7 @@ static void *capture_loop(void *arg) {
                 hdr.stride = hdr.width;
                 hdr.payload_size = (uint32_t)nal_len;
 
-                pthread_mutex_lock(&cam->frame_mu);
-                cam->latest_frame.header = hdr;
-                bytebuf_assign(&cam->latest_frame.data, work_buf.data, nal_len);
-                cam->latest_seq = seq;
-                pthread_cond_broadcast(&cam->frame_cv);
-                pthread_mutex_unlock(&cam->frame_mu);
+                publish_frame(cam, &hdr, work_buf.data);
             }
         } else if (mode_id == 3 && cam->mjpeg_enc.streaming) {
             /* Hardware JPEG/MJPEG encode via Hantro VPU (RK3399) */
@@ -963,16 +986,11 @@ static void *capture_loop(void *arg) {
                 hdr.stride = hdr.width;
                 hdr.payload_size = (uint32_t)jpg_len;
 
-                pthread_mutex_lock(&cam->frame_mu);
-                cam->latest_frame.header = hdr;
-                bytebuf_assign(&cam->latest_frame.data, work_buf.data, jpg_len);
-                cam->latest_seq = seq;
-                pthread_cond_broadcast(&cam->frame_cv);
-                pthread_mutex_unlock(&cam->frame_mu);
+                publish_frame(cam, &hdr, work_buf.data);
             }
         }
 
-        cam_qbuf(cam, buf_idx);
+        if (!cam_qbuf(cam, buf_idx)) break;
 
         ++fps_frames;
         uint64_t now = monotonic_ns();
@@ -1022,6 +1040,7 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
     atomic_init(&cam->running, false);
     atomic_init(&cam->frame_seq_counter, 0);
     atomic_init(&cam->dropped_frames, 0);
+    atomic_init(&cam->last_stream_frame_ns, 0);
     atomic_init(&cam->snap_req, false);
     atomic_init(&cam->cached_exp_us, 10000);
     atomic_init(&cam->cached_gain_x10, 0);
@@ -1135,6 +1154,7 @@ bool camera_start_capture(Camera *cam, char *err, size_t err_sz) {
         pthread_mutex_unlock(&cam->ctrl_mu);
         return false;
     }
+    atomic_store(&cam->last_stream_frame_ns, monotonic_ns());
     atomic_store(&cam->running, true);
     if (pthread_create(&cam->cap_thread, NULL, capture_loop, cam) != 0) {
         atomic_store(&cam->running, false);
@@ -1166,7 +1186,7 @@ void camera_stop_capture(Camera *cam) {
 
 void camera_get_status(Camera *cam, CameraStatus *out) {
     pthread_mutex_lock(&cam->ctrl_mu);
-    refresh_hw_telemetry_locked(cam);
+    if (cam->status.recovery == CAM_RECOVERY_OK) refresh_hw_telemetry_locked(cam);
     cam->status.dropped_frames = atomic_load(&cam->dropped_frames);
     *out = cam->status;
     pthread_mutex_unlock(&cam->ctrl_mu);
@@ -1180,7 +1200,7 @@ bool camera_set_exposure(Camera *cam, const char *mode, uint32_t exposure_us, ch
 
 bool camera_set_gain(Camera *cam, const char *mode, double gain_db, char *err, size_t err_sz) {
     (void)mode;
-    pthread_mutex_lock(&cam->reconfig_mu);
+    if (!lock_reconfiguration(cam, err, err_sz)) return false;
     pthread_mutex_lock(&cam->ctrl_mu);
     double clamped = clamp_dbl(gain_db, 0.0, 48.0);
     bool ok = write_gain_locked(cam, clamped);
@@ -1202,7 +1222,7 @@ bool camera_set_fps(Camera *cam, double target_fps, char *err, size_t err_sz) {
 
 bool camera_set_format(Camera *cam, uint16_t bit_depth, uint32_t roi_x, uint32_t roi_y,
                        uint32_t width, uint32_t height, char *err, size_t err_sz) {
-    pthread_mutex_lock(&cam->reconfig_mu);
+    if (!lock_reconfiguration(cam, err, err_sz)) return false;
     bool was_running = atomic_load(&cam->running);
     if (was_running) camera_stop_capture(cam);
 
@@ -1236,16 +1256,19 @@ bool camera_set_stream_mode(Camera *cam, const char *mode, char *err, size_t err
         return false;
     }
 
+    if (!lock_reconfiguration(cam, err, err_sz)) return false;
     pthread_mutex_lock(&cam->ctrl_mu);
     if (id == 2 && !cam->h264_enc.streaming) {
         if (!h264_enc_open(&cam->h264_enc, cam->status.width, cam->status.height, 8000000, 30, "/dev/video11")) {
             pthread_mutex_unlock(&cam->ctrl_mu);
+            pthread_mutex_unlock(&cam->reconfig_mu);
             snprintf(err, err_sz, "Hardware H.264 encoder unavailable on this platform (use 'mjpeg')");
             return false;
         }
     } else if (id == 3 && !cam->mjpeg_enc.streaming) {
         if (!mjpeg_enc_open(&cam->mjpeg_enc, cam->status.width, cam->status.height, 85, NULL)) {
             pthread_mutex_unlock(&cam->ctrl_mu);
+            pthread_mutex_unlock(&cam->reconfig_mu);
             snprintf(err, err_sz, "Hardware MJPEG encoder unavailable on this platform");
             return false;
         }
@@ -1254,6 +1277,7 @@ bool camera_set_stream_mode(Camera *cam, const char *mode, char *err, size_t err
     atomic_store(&cam->stream_mode_id, id);
     if (id == 2) atomic_store(&cam->keyframe_req, true);
     pthread_mutex_unlock(&cam->ctrl_mu);
+    pthread_mutex_unlock(&cam->reconfig_mu);
     return true;
 }
 
@@ -1297,7 +1321,7 @@ bool camera_get_latest_raw_frame(Camera *cam, FrameBuffer *out) {
 
 bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
                               FrameBuffer *out, char *err, size_t err_sz) {
-    pthread_mutex_lock(&cam->reconfig_mu);
+    if (!lock_reconfiguration(cam, err, err_sz)) return false;
     exposure_us = clamp_u32(exposure_us, 100u, 10000000u);
     gain_db = clamp_dbl(gain_db, 0.0, 48.0);
 
@@ -1366,6 +1390,10 @@ bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
         uint32_t buf_idx = 0, bytesused = 0;
         if (!cam_dqbuf(cam, &buf_idx, &bytesused)) {
             snprintf(err, err_sz, "VIDIOC_DQBUF failed: %s", strerror(errno));
+            break;
+        }
+        if (buf_idx >= cam->buf_count || !bytesused || bytesused > cam->buffers[buf_idx].length) {
+            snprintf(err, err_sz, "Invalid long-exposure capture buffer");
             break;
         }
         double elapsed_ms = (double)(monotonic_ns() - t_start) / 1e6;
@@ -1463,4 +1491,117 @@ restore:
 
 void camera_request_keyframe(Camera *cam) {
     atomic_store(&cam->keyframe_req, true);
+}
+
+void camera_request_reset(Camera *cam) {
+    pthread_mutex_lock(&cam->ctrl_mu);
+    if (cam->status.recovery != CAM_RECOVERY_RUNNING) {
+        cam->status.recovery = CAM_RECOVERY_PENDING;
+        cam->status.recovery_error = NULL;
+    }
+    pthread_mutex_unlock(&cam->ctrl_mu);
+}
+
+static int frame_timeout_ms(const CameraStatus *status) {
+    double fps = clamp_dbl(status->effective_fps, 0.1, 240.0);
+    double period_ms = fmax(1000.0 / fps, status->target_exposure_us / 1000.0);
+    return (int)ceil(fmax(4000.0, 3.0 * period_ms + 1000.0));
+}
+
+static const char *reboot_sensor(Camera *cam) {
+    uint64_t sent_at = monotonic_ns();
+    if (!i2c_ctrl_write_u32(&cam->i2c, REG_SYSTEM_REBOOT, 1))
+        return "I2C camera reset failed. Check the CSI cable and camera power";
+
+    // Only accept an uptime consistent with a new boot.
+    usleep(750000);
+    while (monotonic_ns() - sent_at < UINT64_C(7000000000)) {
+        uint32_t uptime_ms;
+        if (i2c_ctrl_read_u32(&cam->i2c, REG_UPTIME_MS, &uptime_ms) &&
+            uptime_ms <= (monotonic_ns() - sent_at) / 1000000 + 1000) {
+            return NULL;
+        }
+        usleep(250000);
+    }
+    return "Camera did not come back on I2C after reset. Check the CSI cable and camera power";
+}
+
+static const char *restore_capture(Camera *cam, const CameraStatus *saved) {
+    char err[256] = {0};
+    pthread_mutex_lock(&cam->ctrl_mu);
+    bool ok = configure_pipeline_locked(cam, saved->bit_depth, saved->roi_x, saved->roi_y,
+                                        saved->width, saved->height, err, sizeof(err));
+    if (ok && strcmp(cam->status.stream_mode, saved->stream_mode) != 0) {
+        snprintf(err, sizeof(err), "Encoder unavailable for %s", saved->stream_mode);
+        ok = false;
+    }
+    if (ok && !write_gain_locked(cam, saved->target_gain_db)) {
+        snprintf(err, sizeof(err), "I2C write failed restoring gain");
+        ok = false;
+    }
+    if (ok) ok = apply_timing_locked(cam, saved->target_exposure_us, saved->target_fps, NULL, err, sizeof(err));
+    int timeout_ms = frame_timeout_ms(&cam->status);
+    pthread_mutex_unlock(&cam->ctrl_mu);
+    if (ok) ok = camera_start_capture(cam, err, sizeof(err));
+    if (!ok) {
+        fprintf(stderr, "[recovery] restoring capture: %s\n", err);
+        return "Could not restart the capture pipeline after camera reset. See server logs";
+    }
+
+    FrameBuffer frame;
+    framebuf_init(&frame);
+    ok = camera_wait_next_frame(cam, 0, &frame, timeout_ms);
+    framebuf_free(&frame);
+    return ok ? NULL : "No frames after camera reset. Check the CSI cable and camera power";
+}
+
+void camera_poll_recovery(Camera *cam) {
+    // Reconfiguration and long exposures can legitimately pause live capture.
+    if (pthread_mutex_trylock(&cam->reconfig_mu) != 0) return;
+    pthread_mutex_lock(&cam->ctrl_mu);
+    CameraStatus saved = cam->status;
+    uint64_t last_frame = atomic_load(&cam->last_stream_frame_ns);
+    uint64_t now = monotonic_ns();
+    bool manual = saved.recovery == CAM_RECOVERY_PENDING;
+    if (!manual && (saved.recovery != CAM_RECOVERY_OK || !last_frame ||
+                    now - last_frame < (uint64_t)frame_timeout_ms(&saved) * 1000000)) {
+        pthread_mutex_unlock(&cam->ctrl_mu);
+        pthread_mutex_unlock(&cam->reconfig_mu);
+        return;
+    }
+    bool retry = manual || !cam->last_recovery_ns || now - cam->last_recovery_ns >= UINT64_C(30000000000);
+    cam->status.recovery = CAM_RECOVERY_RUNNING;
+    cam->status.measured_fps = 0;
+    cam->status.recovery_attempts += retry;
+    pthread_mutex_unlock(&cam->ctrl_mu);
+
+    int saved_mode = atomic_load(&cam->stream_mode_id);
+    camera_stop_capture(cam);
+    pthread_mutex_lock(&cam->frame_mu);
+    cam->latest_seq = 0;
+    pthread_mutex_unlock(&cam->frame_mu);
+
+    const char *error = "Frame stream stalled again after reset. Check the CSI cable and camera power";
+    if (retry) {
+        fprintf(stderr, "[recovery] %s. Restarting the VEYE camera.\n", manual ? "Remote reset" : "No frames");
+        error = reboot_sensor(cam);
+        if (!error) error = restore_capture(cam, &saved);
+        cam->last_recovery_ns = monotonic_ns();
+    }
+    if (error) camera_stop_capture(cam);
+
+    pthread_mutex_lock(&cam->ctrl_mu);
+    if (error) {
+        uint64_t attempts = cam->status.recovery_attempts;
+        cam->status = saved;
+        cam->status.recovery_attempts = attempts;
+        cam->status.measured_fps = 0;
+        cam->status.streaming = false;
+        atomic_store(&cam->stream_mode_id, saved_mode);
+    }
+    cam->status.recovery = error ? CAM_RECOVERY_FAILED : CAM_RECOVERY_OK;
+    cam->status.recovery_error = error;
+    pthread_mutex_unlock(&cam->ctrl_mu);
+    pthread_mutex_unlock(&cam->reconfig_mu);
+    fprintf(stderr, "[recovery] %s\n", error ? error : "Frame stream recovered");
 }

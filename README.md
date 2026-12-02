@@ -45,6 +45,26 @@ uv run rawcam-viewer
 
 输入板子的主机名或 IP，点 **Connect**。看着预览调焦，按住 **Shift** 点击画面可按选中的区域自动调曝光和增益。
 
+客户端会记住上次的地址、端口和显示设置。重新连接同一台相机时，会恢复上次已应用的曝光、增益、帧率、ROI、位深和预览模式。
+
+预览卡住时，服务端会尝试通过 I²C 重启相机模组，并恢复原来的采集参数。Viewer 会显示恢复进度。恢复失败后，检查排线和相机供电，再点 **Reset Camera** 试一次。
+
 点 **Snap 12-bit Lossless** 可保存为 16 位 PNG、TIFF 或 `.raw`。曝光超过 500 ms 时用 **Single Shot (12-bit)**，最长 10 秒。拍完可保存当前画面，或者点 **Resume Live** 回到预览。
 
 默认 TCP 端口是 `5600`（控制）、`5601`（预览和无损流）、`5602`（抓拍和长曝光单拍）。
+
+## 命令行
+
+在 `viewer` 目录运行 `uv run rawcam --help`。只装命令行客户端时，用 `uv sync --no-default-groups`，然后直接运行 `.venv/bin/rawcam`，或激活虚拟环境后执行下面的命令。
+
+```bash
+rawcam -H marco-rpi4b.local status -j
+rawcam -H marco-rpi4b.local set -e 12.5ms -g 6 --fps 30 --bit-depth 12 --roi 1280x720+0+0
+rawcam -H marco-rpi4b.local snap -o frame.tiff
+rawcam -H marco-rpi4b.local snap -e 2s -o long.png
+rawcam -H marco-rpi4b.local snap -o - > frame.raw
+rawcam -H marco-rpi4b.local stream -n 300 > preview.h264
+rawcam -H rockpi-4c.local stream | ffplay -f mjpeg -i pipe:0
+```
+
+`set` 修改板上当前设置。抓拍使用当前 ROI 和位深，`snap -o -` 输出包含行填充的原始字节。`stream` 输出当前 H.264 或 MJPEG 码流，可用 `status` 查看预览模式。

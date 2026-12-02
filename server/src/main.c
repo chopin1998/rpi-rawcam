@@ -69,6 +69,11 @@ static bool json_get_u32(const char *json, const char *key, uint32_t *out) {
 }
 
 static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
+    const char *recovery = "ok";
+    if (s->recovery == CAM_RECOVERY_PENDING) recovery = "pending";
+    else if (s->recovery == CAM_RECOVERY_RUNNING) recovery = "recovering";
+    else if (s->recovery == CAM_RECOVERY_FAILED) recovery = "failed";
+
     char modes[96];
     int mpos = 0;
     mpos += snprintf(modes + mpos, sizeof(modes) - (size_t)mpos, "[");
@@ -103,7 +108,8 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
         "\"gain_mode\":\"%s\",\"target_gain_db\":%.2f,\"actual_gain_db\":%.2f,"
         "\"target_fps\":%.2f,\"effective_fps\":%.2f,\"sensor_max_fps\":%.2f,\"measured_fps\":%.2f,"
         "\"fps_clamped_by_exposure\":%s,"
-        "\"frame_seq\":%llu,\"dropped_frames\":%llu,\"streaming\":%s}}\n",
+        "\"frame_seq\":%llu,\"dropped_frames\":%llu,\"streaming\":%s,"
+        "\"camera_recovery\":\"%s\",\"recovery_attempts\":%llu,\"recovery_error\":\"%s\"}}\n",
         s->platform[0] ? s->platform : "unknown",
         s->sensor_type[0] ? s->sensor_type : "mono",
         s->camera_model, s->video_dev, s->subdev_dev, s->i2c_dev,
@@ -116,7 +122,8 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
         s->target_fps, s->effective_fps, s->sensor_max_fps, s->measured_fps,
         s->fps_clamped_by_exposure ? "true" : "false",
         (unsigned long long)s->frame_seq, (unsigned long long)s->dropped_frames,
-        s->streaming ? "true" : "false"
+        s->streaming ? "true" : "false",
+        recovery, (unsigned long long)s->recovery_attempts, s->recovery_error ? s->recovery_error : ""
     );
 }
 
@@ -170,6 +177,8 @@ static void handle_command(Camera *cam, const char *line, char *resp, size_t res
 
     if (strcmp(cmd, "get_status") == 0) {
         /* return status below */
+    } else if (strcmp(cmd, "reset_camera") == 0) {
+        camera_request_reset(cam);
     } else if (strcmp(cmd, "set_exposure") == 0) {
         camera_get_status(cam, &st);
         char mode[16];
@@ -297,7 +306,11 @@ static void *stream_client_thread(void *arg) {
     uint64_t last_seq = 0;
 
     while (!atomic_load(&g_stop)) {
-        if (!camera_wait_next_frame(cam, last_seq, &frame, 500)) continue;
+        if (!camera_wait_next_frame(cam, last_seq, &frame, 500)) {
+            struct pollfd pfd = { cfd, POLLRDHUP, 0 };
+            if (poll(&pfd, 1, 0) > 0) break;
+            continue;
+        }
         last_seq = frame.header.frame_seq;
         if (!send_all(cfd, &frame.header, sizeof(frame.header))) break;
         if (!send_all(cfd, frame.data.data, frame.header.payload_size)) break;
@@ -387,6 +400,12 @@ static void *snap_client_thread(void *arg) {
         }
     } else if (strcmp(cmd, "snap") == 0) {
         ok = camera_get_latest_raw_frame(cam, &raw);
+        if (!ok) {
+            CameraStatus st;
+            camera_get_status(cam, &st);
+            snprintf(err, sizeof(err), "%s", st.recovery_error ? st.recovery_error :
+                     (st.recovery == CAM_RECOVERY_OK ? "No fresh camera frame" : "Camera recovery in progress"));
+        }
     } else {
         fprintf(stderr, "[snap] unknown cmd '%s' from %s\n", cmd, peer);
     }
@@ -519,6 +538,7 @@ int main(int argc, char **argv) {
     pthread_create(&snap_thr, NULL, accept_loop, &snap_arg);
 
     while (!atomic_load(&g_stop)) {
+        camera_poll_recovery(&cam);
         usleep(200000);
     }
 

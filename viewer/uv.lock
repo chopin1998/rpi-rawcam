@@ -244,21 +244,34 @@ name = "rawcam-viewer"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "av" },
     { name = "numpy" },
     { name = "pillow" },
+]
+
+[package.optional-dependencies]
+gui = [
+    { name = "av" },
     { name = "pyopengl" },
     { name = "pyside6" },
 ]
 
+[package.dev-dependencies]
+gui = [
+    { name = "rawcam-viewer", extra = ["gui"] },
+]
+
 [package.metadata]
 requires-dist = [
-    { name = "av" },
+    { name = "av", marker = "extra == 'gui'" },
     { name = "numpy" },
     { name = "pillow" },
-    { name = "pyopengl" },
-    { name = "pyside6" },
+    { name = "pyopengl", marker = "extra == 'gui'" },
+    { name = "pyside6", marker = "extra == 'gui'" },
 ]
+provides-extras = ["gui"]
+
+[package.metadata.requires-dev]
+gui = [{ name = "rawcam-viewer", extras = ["gui"] }]
 
 [[package]]
 name = "shiboken6"

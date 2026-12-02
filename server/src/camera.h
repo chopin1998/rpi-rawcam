@@ -33,6 +33,13 @@ typedef struct {
 void framebuf_init(FrameBuffer *f);
 void framebuf_free(FrameBuffer *f);
 
+typedef enum {
+    CAM_RECOVERY_OK,
+    CAM_RECOVERY_PENDING,
+    CAM_RECOVERY_RUNNING,
+    CAM_RECOVERY_FAILED,
+} CameraRecovery;
+
 typedef struct {
     char     platform[16];     /* "rpi" or "rk3399" */
     char     sensor_type[16];  /* "mono" or "bayer" */
@@ -74,6 +81,9 @@ typedef struct {
     uint64_t frame_seq;
     uint64_t dropped_frames;
     bool     streaming;
+    CameraRecovery recovery;
+    const char *recovery_error;
+    uint64_t recovery_attempts;
 } CameraStatus;
 
 typedef struct {
@@ -116,6 +126,8 @@ typedef struct {
     uint64_t        latest_seq;
     atomic_uint_fast64_t frame_seq_counter;
     atomic_uint_fast64_t dropped_frames;
+    atomic_uint_fast64_t last_stream_frame_ns;
+    uint64_t last_recovery_ns;
 
     /* On-demand latest lossless 10/12-bit RAW frame for snapshots */
     pthread_mutex_t raw_mu;
@@ -150,5 +162,7 @@ bool camera_get_latest_raw_frame(Camera *cam, FrameBuffer *out);
 bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
                               FrameBuffer *out, char *err, size_t err_sz);
 void camera_request_keyframe(Camera *cam);
+void camera_request_reset(Camera *cam);
+void camera_poll_recovery(Camera *cam);
 
 #endif /* RAWCAM_CAMERA_H */
