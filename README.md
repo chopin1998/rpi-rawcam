@@ -49,7 +49,7 @@ uv run rawcam-viewer
 
 预览卡住时，服务端会尝试通过 I²C 重启相机模组，并恢复原来的采集参数。Viewer 会显示恢复进度。恢复失败后，检查排线和相机供电，再点 **Reset Camera** 试一次。
 
-点 **Snap 12-bit Lossless** 可保存为 16 位 PNG、TIFF 或 `.raw`。曝光超过 500 ms 时用 **Single Shot (12-bit)**，最长 10 秒。拍完可保存当前画面，或者点 **Resume Live** 回到预览。
+点 **Snap 12-bit Lossless** 可保存为 16 位 PNG、TIFF 或 `.raw`。曝光超过 500 ms 时用 **Single Shot (12-bit)**（最大曝光、最小帧率和最大增益均由服务端自动探测上报，如 IMX462M 实测最长约 7.7 秒）。拍完可保存当前画面，或者点 **Resume Live** 回到预览。
 
 默认 TCP 端口是 `5600`（控制）、`5601`（预览和无损流）、`5602`（抓拍和长曝光单拍）。
 
@@ -80,7 +80,7 @@ uv run rawcam-web --port 8080            # 跑在板上默认连 127.0.0.1
 # uv run rawcam-web --cam-host 192.168.110.40 --port 8080  # 也可远程代理
 ```
 
-然后用任意浏览器访问 `http://<soc-ip>:8080`，即可查看实时压缩流（MJPEG 直通 / H.264 fMP4 MSE 硬解）、调节曝光/增益/帧率/ROI，并指定曝光与增益单帧抓拍下载 16-bit PNG / TIFF / `.raw`。脚本也可以直接用 HTTP 接口抓拍：
+然后用任意浏览器访问 `http://<soc-ip>:8080`，即可查看实时压缩流（Web 端预览仅使用 MJPEG 直通 / H.264 fMP4 MSE 硬解，不推 RAW 预览流）、调节曝光/增益/帧率/ROI，并指定曝光与增益单帧抓拍下载 16-bit PNG / TIFF / `.raw` 无损原图。脚本也可以直接用 HTTP 接口抓拍：
 
 ```bash
 curl -o shot.png "http://192.168.110.40:8080/api/raw?exposure_us=1500000&gain_db=3&format=png"
