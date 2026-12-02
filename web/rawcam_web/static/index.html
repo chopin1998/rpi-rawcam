@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RAWCam Web</title>
+<style>
+  :root {
+    --bg: #111318;
+    --panel: #181c24;
+    --border: #2a303d;
+    --text: #e6eaf2;
+    --muted: #93a0b8;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    background: #14171f;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  header .title { font-weight: 700; font-size: 15px; letter-spacing: 0.3px; }
+  .pill {
+    font-size: 12px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: #222836;
+    color: var(--muted);
+  }
+  .pill.ok { color: var(--ok); background: rgba(34, 197, 94, 0.14); }
+  .pill.warn { color: var(--warn); background: rgba(245, 158, 11, 0.14); }
+  .spacer { flex: 1; }
+  main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .viewport {
+    flex: 1;
+    background: #090b0f;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    overflow: hidden;
+    min-width: 0;
+  }
+  .viewport video, .viewport img {
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    display: block;
+  }
+  .hidden { display: none !important; }
+  aside {
+    width: 340px;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 10px 12px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    background: #1c212b;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card h3 {
+    margin: 0;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--muted);
+  }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .row label { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  input[type="number"], select {
+    background: #131720;
+    color: var(--text);
+    border: 1px solid #323a4b;
+    border-radius: 5px;
+    padding: 5px 8px;
+    font-size: 13px;
+    min-width: 0;
+  }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  button, a.btn {
+    background: #273043;
+    color: var(--text);
+    border: 1px solid #394661;
+    border-radius: 5px;
+    padding: 6px 10px;
+    font-size: 13px;
+    cursor: pointer;
+    text-decoration: none;
+    text-align: center;
+    display: inline-block;
+  }
+  button:hover, a.btn:hover { background: #33405a; }
+  button.primary { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { background: var(--accent-hover); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .meta { font-size: 12px; color: var(--muted); }
+  .warn-text { font-size: 12px; color: var(--warn); }
+  .dl-bar { display: flex; gap: 6px; }
+  .dl-bar a { flex: 1; font-size: 12px; padding: 5px 6px; }
+  @media (max-width: 860px) {
+    main { flex-direction: column; }
+    aside { width: 100%; max-height: 48vh; border-left: none; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="title">RAWCam Web</span>
+  <span id="connPill" class="pill">Connecting...</span>
+  <span id="streamPill" class="pill">—</span>
+  <span id="hwPill" class="pill">—</span>
+  <div class="spacer"></div>
+  <label style="color:var(--muted);font-size:13px;">Stream:</label>
+  <select id="streamMode"></select>
+  <button id="instantSnapBtn">Instant RAW12</button>
+</header>
+
+<main>
+  <section class="viewport">
+    <video id="videoEl" autoplay muted playsinline class="hidden"></video>
+    <img id="mjpegEl" alt="Live stream" class="hidden" />
+    <img id="stillEl" alt="Captured 12-bit still" class="hidden" />
+  </section>
+
+  <aside>
+    <div class="card">
+      <h3>Live Exposure (≤ 500 ms)</h3>
+      <div class="row">
+        <input id="expMs" type="number" step="0.5" min="0.05" max="500" value="10" style="width:105px" />
+        <label>ms</label>
+        <span id="hwExp" class="meta" style="margin-left:auto">HW: —</span>
+      </div>
+      <input id="expSlider" type="range" min="0" max="1000" value="575" />
+    </div>
+
+    <div class="card">
+      <h3>Gain (Manual)</h3>
+      <div class="row">
+        <input id="gainDb" type="number" step="0.5" min="0" max="48" value="0" style="width:95px" />
+        <label>dB</label>
+        <span id="hwGain" class="meta" style="margin-left:auto">HW: —</span>
+      </div>
+      <input id="gainSlider" type="range" min="0" max="480" value="0" />
+    </div>
+
+    <div class="card">
+      <h3>Frame Rate (Adaptive)</h3>
+      <div class="row">
+        <input id="fpsVal" type="number" step="1" min="1" max="120" value="30" style="width:85px" />
+        <label>fps</label>
+        <span id="effFps" class="meta" style="margin-left:auto">Eff: —</span>
+      </div>
+      <input id="fpsSlider" type="range" min="1" max="60" value="30" />
+      <div id="fpsClamp" class="warn-text hidden"></div>
+    </div>
+
+    <div class="card">
+      <h3>Single-Frame RAW12 Capture</h3>
+      <div class="row">
+        <label>Exp</label>
+        <input id="shotExpMs" type="number" step="50" min="1" max="7692" value="1000" style="flex:1" />
+        <label>ms</label>
+        <label>Gain</label>
+        <input id="shotGainDb" type="number" step="0.5" min="0" max="48" value="0" style="width:72px" />
+        <label>dB</label>
+      </div>
+      <div class="row">
+        <button id="captureBtn" class="primary" style="flex:1">Capture RAW12</button>
+        <button id="resumeBtn" disabled>Resume Live</button>
+      </div>
+      <div id="shotMeta" class="meta">Specify exposure &amp; gain for a lossless 10/12-bit frame.</div>
+      <div id="dlBar" class="dl-bar hidden">
+        <a id="dlPng" class="btn" download>16-bit PNG</a>
+        <a id="dlTiff" class="btn" download>16-bit TIFF</a>
+        <a id="dlRaw" class="btn" download>.raw</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Format &amp; ROI</h3>
+      <div class="row">
+        <select id="bitDepth" style="width:95px"></select>
+        <select id="roiPreset" style="flex:1"></select>
+      </div>
+      <div class="row">
+        <label>X</label><input id="roiX" type="number" step="8" min="0" value="0" style="flex:1" />
+        <label>Y</label><input id="roiY" type="number" step="4" min="0" value="0" style="flex:1" />
+      </div>
+      <div class="row">
+        <label>W</label><input id="roiW" type="number" step="8" min="368" value="1944" style="flex:1" />
+        <label>H</label><input id="roiH" type="number" step="4" min="304" value="1096" style="flex:1" />
+        <button id="applyFmtBtn">Apply</button>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+let currentMode = null;
+let showingStill = false;
+let ws = null;
+let mediaSource = null;
+let sourceBuffer = null;
+let sbQueue = [];
+let capsSig = "";
+
+function msToSlider(ms) {
+  ms = Math.max(0.05, Math.min(500, ms));
+  return Math.round(1000 * Math.log(ms / 0.05) / Math.log(500 / 0.05));
+}
+function sliderToMs(v) {
+  return +(0.05 * Math.pow(500 / 0.05, v / 1000)).toFixed(2);
+}
+
+function debounce(fn, wait = 90) {
+  let t = null;
+  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), wait); };
+}
+
+async function apiCmd(payload) {
+  const res = await fetch("/api/cmd", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || "Command failed");
+  applyStatus(data.status, false);
+  return data.status;
+}
+
+function stopStreams() {
+  if (ws) { try { ws.close(); } catch {} ws = null; }
+  $("mjpegEl").src = "";
+  $("videoEl").removeAttribute("src");
+  $("videoEl").load();
+  mediaSource = null;
+  sourceBuffer = null;
+  sbQueue = [];
+}
+
+function showView(which) {
+  $("videoEl").classList.toggle("hidden", which !== "video");
+  $("mjpegEl").classList.toggle("hidden", which !== "mjpeg");
+  $("stillEl").classList.toggle("hidden", which !== "still");
+}
+
+function startMjpeg() {
+  stopStreams();
+  if (showingStill) return;
+  showView("mjpeg");
+  $("mjpegEl").src = `/stream/mjpeg?t=${Date.now()}`;
+  $("streamPill").textContent = "MJPEG Live";
+}
+
+function startH264Mse() {
+  if (!window.MediaSource) { startMjpeg(); return; }
+  stopStreams();
+  if (showingStill) return;
+  showView("video");
+  $("streamPill").textContent = "H.264 MSE (HW)";
+
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/h264`);
+  ws.binaryType = "arraybuffer";
+
+  const video = $("videoEl");
+  const flushQueue = () => {
+    if (!sourceBuffer || sourceBuffer.updating || sbQueue.length === 0) return;
+    try {
+      sourceBuffer.appendBuffer(sbQueue.shift());
+      // Keep live edge latency tiny
+      if (video.buffered.length > 0) {
+        const end = video.buffered.end(video.buffered.length - 1);
+        if (end - video.currentTime > 0.35) video.currentTime = end - 0.05;
+      }
+    } catch (e) {
+      console.warn("MSE append error, falling back to MJPEG:", e);
+      startMjpeg();
+    }
+  };
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "fallback") { startMjpeg(); return; }
+      if (msg.type === "mime") {
+        if (!MediaSource.isTypeSupported(msg.mime)) { startMjpeg(); return; }
+        mediaSource = new MediaSource();
+        video.src = URL.createObjectURL(mediaSource);
+        mediaSource.addEventListener("sourceopen", () => {
+          try {
+            sourceBuffer = mediaSource.addSourceBuffer(msg.mime);
+            sourceBuffer.mode = "segments";
+            sourceBuffer.addEventListener("updateend", flushQueue);
+            flushQueue();
+            video.play().catch(() => {});
+          } catch { startMjpeg(); }
+        });
+      }
+      return;
+    }
+    sbQueue.push(ev.data);
+    if (sbQueue.length > 8) sbQueue.splice(0, sbQueue.length - 4);
+    flushQueue();
+  };
+  ws.onerror = () => { if (!showingStill) startMjpeg(); };
+}
+
+function startLiveStream(mode) {
+  currentMode = mode;
+  if (showingStill) return;
+  if (mode === "h264") startH264Mse();
+  else startMjpeg();
+}
+
+function syncCapabilities(st) {
+  const sw = st.sensor_width || 1944;
+  const sh = st.sensor_height || 1096;
+  const minW = st.min_roi_width || 368;
+  const minH = st.min_roi_height || 304;
+  const maxExpMs = Math.max(500, Math.floor((st.max_exposure_us || 7692000) / 1000));
+  const maxGain = st.max_gain_db || 48;
+  const modes = st.available_stream_modes || ["h264", "lossless", "preview8"];
+  const bds = st.available_bit_depths || [12, 10];
+  const sig = JSON.stringify([sw, sh, minW, minH, maxExpMs, maxGain, modes, bds]);
+  if (sig === capsSig) return;
+  capsSig = sig;
+
+  $("shotExpMs").max = maxExpMs;
+  $("shotGainDb").max = maxGain;
+  $("gainDb").max = maxGain;
+  $("gainSlider").max = Math.round(maxGain * 10);
+  $("shotMeta").textContent = `HW range: 0.05–${maxExpMs} ms, 0–${maxGain.toFixed(0)} dB`;
+
+  const modeLabels = {
+    h264: "H.264 Hardware",
+    mjpeg: "MJPEG Hardware",
+    lossless: "Lossless RAW (MJPEG view)",
+    preview8: "8-bit Preview",
+  };
+  $("streamMode").innerHTML = modes.map(m => `<option value="${m}">${modeLabels[m] || m}</option>`).join("");
+  $("streamMode").value = st.stream_mode;
+
+  $("bitDepth").innerHTML = bds.map(b => `<option value="${b}">RAW${b}</option>`).join("");
+  $("bitDepth").value = st.bit_depth;
+
+  const presets = [[`Full (${sw}×${sh})`, 0, 0, sw, sh]];
+  for (const [name, pw, ph] of [["4K", 3840, 2160], ["2K", 2560, 1440], ["1080p", 1920, 1080], ["720p", 1280, 720], ["VGA", 640, 480]]) {
+    if (pw >= minW && pw <= sw && ph >= minH && ph <= sh && !(pw === sw && ph === sh)) {
+      const ox = Math.floor((sw - pw) / 2 / 8) * 8;
+      const oy = Math.floor((sh - ph) / 2 / 4) * 4;
+      presets.push([`${name} (${pw}×${ph})`, ox, oy, pw, ph]);
+    }
+  }
+  $("roiPreset").innerHTML = presets.map(p => `<option value="${p.slice(1).join(",")}">${p[0]}</option>`).join("");
+  $("roiX").max = sw - minW; $("roiY").max = sh - minH;
+  $("roiW").min = minW; $("roiW").max = sw;
+  $("roiH").min = minH; $("roiH").max = sh;
+}
+
+function applyStatus(st, syncInputs) {
+  $("connPill").textContent = `${st.camera_model} (${st.platform || "soc"})`;
+  $("connPill").className = "pill ok";
+  $("hwPill").textContent = `${st.width}×${st.height} RAW${st.bit_depth} · cam ${st.measured_fps.toFixed(1)} fps`;
+  $("hwExp").textContent = `HW: ${(st.actual_exposure_us / 1000).toFixed(2)} ms`;
+  $("hwGain").textContent = `HW: ${st.actual_gain_db.toFixed(1)} dB`;
+  $("effFps").textContent = `Eff ${st.effective_fps.toFixed(1)}/${Math.round(st.sensor_max_fps)}`;
+  $("fpsSlider").max = Math.max(1, Math.round(st.sensor_max_fps));
+
+  if (st.fps_clamped_by_exposure) {
+    $("fpsClamp").textContent = `Clamped by exposure (${(st.target_exposure_us/1000).toFixed(1)} ms); recovers to ${st.target_fps.toFixed(1)} fps.`;
+    $("fpsClamp").classList.remove("hidden");
+  } else {
+    $("fpsClamp").classList.add("hidden");
+  }
+
+  syncCapabilities(st);
+  if (st.stream_mode !== currentMode) startLiveStream(st.stream_mode);
+
+  if (syncInputs) {
+    const expMs = +(st.target_exposure_us / 1000).toFixed(2);
+    $("expMs").value = Math.min(500, expMs);
+    $("expSlider").value = msToSlider(expMs);
+    $("gainDb").value = st.target_gain_db;
+    $("gainSlider").value = Math.round(st.target_gain_db * 10);
+    $("fpsVal").value = st.target_fps;
+    $("fpsSlider").value = Math.round(st.target_fps);
+    $("streamMode").value = st.stream_mode;
+    $("bitDepth").value = st.bit_depth;
+    $("roiX").value = st.roi_x; $("roiY").value = st.roi_y;
+    $("roiW").value = st.width; $("roiH").value = st.height;
+  }
+}
+
+async function pollStatus(syncInputs = false) {
+  try {
+    const res = await fetch("/api/status");
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error);
+    applyStatus(data.status, syncInputs);
+  } catch (e) {
+    $("connPill").textContent = "Disconnected";
+    $("connPill").className = "pill warn";
+  }
+}
+
+const sendExp = debounce(() => apiCmd({ cmd: "set_exposure", mode: "manual", exposure_us: Math.round(+$("expMs").value * 1000) }).catch(console.error));
+const sendGain = debounce(() => apiCmd({ cmd: "set_gain", mode: "manual", gain_db: +$("gainDb").value }).catch(console.error));
+const sendFps = debounce(() => apiCmd({ cmd: "set_fps", target_fps: +$("fpsVal").value }).catch(console.error));
+
+$("expMs").addEventListener("input", () => { $("expSlider").value = msToSlider(+$("expMs").value); sendExp(); });
+$("expSlider").addEventListener("input", () => { $("expMs").value = sliderToMs(+$("expSlider").value); sendExp(); });
+$("gainDb").addEventListener("input", () => { $("gainSlider").value = Math.round(+$("gainDb").value * 10); sendGain(); });
+$("gainSlider").addEventListener("input", () => { $("gainDb").value = (+$("gainSlider").value / 10).toFixed(1); sendGain(); });
+$("fpsVal").addEventListener("input", () => { $("fpsSlider").value = Math.round(+$("fpsVal").value); sendFps(); });
+$("fpsSlider").addEventListener("input", () => { $("fpsVal").value = $("fpsSlider").value; sendFps(); });
+
+$("streamMode").addEventListener("change", async () => {
+  await apiCmd({ cmd: "set_stream_mode", mode: $("streamMode").value });
+  startLiveStream($("streamMode").value);
+});
+
+$("roiPreset").addEventListener("change", () => {
+  const [x, y, w, h] = $("roiPreset").value.split(",").map(Number);
+  $("roiX").value = x; $("roiY").value = y; $("roiW").value = w; $("roiH").value = h;
+});
+
+$("applyFmtBtn").addEventListener("click", async () => {
+  await apiCmd({
+    cmd: "set_format",
+    bit_depth: +$("bitDepth").value,
+    roi_x: +$("roiX").value,
+    roi_y: +$("roiY").value,
+    width: +$("roiW").value,
+    height: +$("roiH").value,
+  });
+  startLiveStream(currentMode);
+});
+
+async function runCapture(payload) {
+  $("captureBtn").disabled = true;
+  $("instantSnapBtn").disabled = true;
+  $("shotMeta").textContent = payload.exposure_us
+    ? `Capturing ${(payload.exposure_us / 1000).toFixed(0)} ms RAW12 frame...`
+    : "Grabbing instant RAW12 frame...";
+  try {
+    const res = await fetch("/api/capture", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "Capture failed");
+
+    showingStill = true;
+    stopStreams();
+    showView("still");
+    $("stillEl").src = `${data.preview_url}?t=${Date.now()}`;
+    $("resumeBtn").disabled = false;
+    $("streamPill").textContent = `RAW${data.bit_depth} Still`;
+    $("dlPng").href = data.download_png;
+    $("dlTiff").href = data.download_tiff;
+    $("dlRaw").href = data.download_raw;
+    $("dlBar").classList.remove("hidden");
+
+    let info = `${data.width}×${data.height} ${data.pixel_format} · ${(data.exposure_us/1000).toFixed(2)} ms · ${data.gain_db} dB · min=${data.min} max=${data.max} mean=${data.mean} (${data.elapsed_s}s)`;
+    if (data.restore_warning) info += ` ⚠ ${data.restore_warning}`;
+    $("shotMeta").textContent = info;
+  } catch (e) {
+    $("shotMeta").textContent = `Capture error: ${e.message}`;
+  } finally {
+    $("captureBtn").disabled = false;
+    $("instantSnapBtn").disabled = false;
+  }
+}
+
+$("captureBtn").addEventListener("click", () => {
+  runCapture({
+    exposure_us: Math.round(+$("shotExpMs").value * 1000),
+    gain_db: +$("shotGainDb").value,
+  });
+});
+
+$("instantSnapBtn").addEventListener("click", () => runCapture({}));
+
+$("resumeBtn").addEventListener("click", () => {
+  showingStill = false;
+  $("resumeBtn").disabled = true;
+  startLiveStream(currentMode || "h264");
+});
+
+pollStatus(true);
+setInterval(() => pollStatus(false), 1500);
+</script>
+</body>
+</html>

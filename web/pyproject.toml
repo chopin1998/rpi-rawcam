@@ -1,0 +1,17 @@
+[project]
+name = "rawcam-web"
+version = "0.1.0"
+description = "Zero-client Web UI and HTTP/WebSocket gateway for rawcamd"
+dependencies = [
+    "aiohttp",
+    "numpy",
+    "Pillow",
+    "av",
+]
+
+[project.scripts]
+rawcam-web = "rawcam_web.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

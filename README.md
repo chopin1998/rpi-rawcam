@@ -68,3 +68,20 @@ rawcam -H rockpi-4c.local stream | ffplay -f mjpeg -i pipe:0
 ```
 
 `set` 修改板上当前设置。抓拍使用当前 ROI 和位深，`snap -o -` 输出包含行填充的原始字节。`stream` 输出当前 H.264 或 MJPEG 码流，可用 `status` 查看预览模式。
+
+## Web 访问（无客户端）
+
+在板上（或任意可访问板子的机器上）进入 `web` 目录启动轻量 HTTP/WebSocket 网关：
+
+```bash
+cd ~/rpi-rawcam/web
+uv sync
+uv run rawcam-web --port 8080            # 跑在板上默认连 127.0.0.1
+# uv run rawcam-web --cam-host 192.168.110.40 --port 8080  # 也可远程代理
+```
+
+然后用任意浏览器访问 `http://<soc-ip>:8080`，即可查看实时压缩流（MJPEG 直通 / H.264 fMP4 MSE 硬解）、调节曝光/增益/帧率/ROI，并指定曝光与增益单帧抓拍下载 16-bit PNG / TIFF / `.raw`。脚本也可以直接用 HTTP 接口抓拍：
+
+```bash
+curl -o shot.png "http://192.168.110.40:8080/api/raw?exposure_us=1500000&gain_db=3&format=png"
+```
