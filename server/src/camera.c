@@ -234,10 +234,129 @@ static void unpack_rkisp1_be_to_le_u16(const uint8_t *src, uint32_t src_stride,
     }
 }
 
+static void apply_preview_dpc_y8(Camera *cam, uint8_t *dst, uint32_t dst_stride,
+                                 uint32_t w, uint32_t h,
+                                 uint32_t sensor_x0, uint32_t sensor_y0,
+                                 uint32_t exp_us, uint32_t gain_x10, uint16_t bd) {
+    if (!cam || !atomic_load_explicit(&cam->preview_dpc_enabled, memory_order_relaxed)) return;
+    if (w < 3 || h < 3 || (bd != 10 && bd != 12)) return;
+
+    pthread_mutex_lock(&cam->dpc_mu);
+    if (!cam->dpc_count || cam->dpc_bit_depth != bd || !cam->dpc_bitset ||
+        (size_t)w * (size_t)h > cam->dpc_bitset_words * 32u) {
+        pthread_mutex_unlock(&cam->dpc_mu);
+        return;
+    }
+
+    float t_sec = (exp_us > 0 ? (float)exp_us : 1.0f) * 1e-6f;
+    float g_lin = powf(10.0f, ((float)gain_x10 * 0.1f) / 20.0f);
+    float noise = cam->dpc_base_noise + cam->dpc_gain_slope * g_lin;
+    float thresh_dn = fmaxf((float)(12 << (bd - 10)), 7.5f * noise);
+    float scale_y8 = 1.0f / (float)(1u << (bd - 8));
+    float eps_y8 = fmaxf(1.0f, noise * scale_y8);
+    int min_delta_y8 = (int)lrintf(fmaxf(2.0f, fmaxf((float)(6 << (bd - 10)), 4.0f * noise) * scale_y8));
+
+    uint32_t active_n = 0;
+    uint32_t *bitset = cam->dpc_bitset;
+    uint32_t *coords = cam->dpc_active_coords;
+    uint8_t  *rep_vals = cam->dpc_repaired_vals;
+    const BadPixelEntry *entries = cam->dpc_entries;
+    const uint32_t count = cam->dpc_count;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        float pred_dn = (entries[i].offset_dn + entries[i].rate_dn_per_s * t_sec) * g_lin;
+        if (pred_dn < thresh_dn) continue;
+        if (entries[i].x < sensor_x0 || entries[i].y < sensor_y0) continue;
+        uint32_t lx = entries[i].x - sensor_x0;
+        uint32_t ly = entries[i].y - sensor_y0;
+        if (lx >= w || ly >= h) continue;
+        size_t bit_idx = (size_t)ly * (size_t)w + (size_t)lx;
+        bitset[bit_idx >> 5] |= (1u << (bit_idx & 31u));
+        coords[active_n++] = (ly << 16) | lx;
+    }
+
+    static const int kDx[8] = { -1, 1,  0, 0, -1, 1,  1, -1 };
+    static const int kDy[8] = {  0, 0, -1, 1, -1, 1, -1,  1 };
+    static const float kDistW[4] = { 1.0f, 1.0f, 0.5f, 0.5f };
+
+    for (uint32_t k = 0; k < active_n; ++k) {
+        int lx = (int)(coords[k] & 0xFFFFu);
+        int ly = (int)(coords[k] >> 16);
+        uint8_t orig = dst[(size_t)ly * dst_stride + (size_t)lx];
+
+        uint8_t nb_val[8];
+        bool    nb_ok[8];
+        uint8_t min_nb = 255, max_nb = 0;
+        bool    any_nb = false;
+        float   fb_wsum = 0.0f, fb_sum = 0.0f;
+
+        for (int j = 0; j < 8; ++j) {
+            int nx = lx + kDx[j];
+            int ny = ly + kDy[j];
+            if (nx >= 0 && nx < (int)w && ny >= 0 && ny < (int)h) {
+                size_t bidx = (size_t)ny * (size_t)w + (size_t)nx;
+                if (!(bitset[bidx >> 5] & (1u << (bidx & 31u)))) {
+                    uint8_t v = dst[(size_t)ny * dst_stride + (size_t)nx];
+                    nb_val[j] = v;
+                    nb_ok[j] = true;
+                    if (v < min_nb) min_nb = v;
+                    if (v > max_nb) max_nb = v;
+                    any_nb = true;
+                    float dw = kDistW[j >> 1];
+                    fb_wsum += dw;
+                    fb_sum += dw * (float)v;
+                    continue;
+                }
+            }
+            nb_val[j] = 0;
+            nb_ok[j] = false;
+        }
+
+        if (!any_nb) {
+            rep_vals[k] = orig;
+            continue;
+        }
+
+        float pair_wsum = 0.0f, pair_sum = 0.0f;
+        for (int p = 0; p < 4; ++p) {
+            int l_i = 2 * p, r_i = 2 * p + 1;
+            if (nb_ok[l_i] && nb_ok[r_i]) {
+                float lv = (float)nb_val[l_i];
+                float rv = (float)nb_val[r_i];
+                float denom = fabsf(lv - rv) + eps_y8;
+                float w_p = kDistW[p] / (denom * denom);
+                pair_wsum += w_p;
+                pair_sum += w_p * 0.5f * (lv + rv);
+            }
+        }
+
+        float fit = (pair_wsum > 0.0f) ? (pair_sum / pair_wsum) : (fb_sum / fb_wsum);
+        if (fit < (float)min_nb) fit = (float)min_nb;
+        if (fit > (float)max_nb) fit = (float)max_nb;
+        uint8_t f8 = (uint8_t)lrintf(fit);
+        rep_vals[k] = ((int)orig - (int)f8 >= min_delta_y8) ? f8 : orig;
+    }
+
+    for (uint32_t k = 0; k < active_n; ++k) {
+        uint32_t lx = coords[k] & 0xFFFFu;
+        uint32_t ly = coords[k] >> 16;
+        dst[(size_t)ly * dst_stride + (size_t)lx] = rep_vals[k];
+        size_t bit_idx = (size_t)ly * (size_t)w + (size_t)lx;
+        bitset[bit_idx >> 5] &= ~(1u << (bit_idx & 31u));
+    }
+
+    pthread_mutex_unlock(&cam->dpc_mu);
+}
+
 typedef struct {
+    Camera        *cam;
     const uint8_t *src;
     uint32_t       src_stride;
     uint32_t       src_w;
+    uint32_t       roi_x;
+    uint32_t       roi_y_plus_top;
+    uint32_t       exp_us;
+    uint32_t       gain_x10;
     uint16_t       bit_depth;
     CamBackend     backend;
 } PreviewFillCtx;
@@ -245,16 +364,22 @@ typedef struct {
 static void fill_y_for_preview(uint8_t *dst_y, uint32_t dst_stride,
                                uint32_t ew, uint32_t eh, void *user_ctx) {
     PreviewFillCtx *ctx = (PreviewFillCtx *)user_ctx;
+    uint32_t x_off_px = 0;
     if (ctx->backend == CAM_BACKEND_RKISP1) {
-        uint32_t x_off = (ctx->src_w > ew) ? ((ctx->src_w - ew) / 2) : 0;
-        extract_rkisp1_be_to_y8_strided(ctx->src, ctx->src_stride, dst_y, dst_stride, ew, eh, x_off);
+        x_off_px = (ctx->src_w > ew) ? ((ctx->src_w - ew) / 2) : 0;
+        extract_rkisp1_be_to_y8_strided(ctx->src, ctx->src_stride, dst_y, dst_stride, ew, eh, x_off_px);
     } else if (ctx->bit_depth == 10) {
         uint32_t x_off_quads = (ctx->src_w > ew) ? ((ctx->src_w - ew) / 2 / 4) : 0;
+        x_off_px = x_off_quads * 4;
         extract_y10p_to_y8_strided(ctx->src, ctx->src_stride, dst_y, dst_stride, ew, eh, x_off_quads);
     } else {
         uint32_t x_off_pairs = (ctx->src_w > ew) ? ((ctx->src_w - ew) / 2 / 2) : 0;
+        x_off_px = x_off_pairs * 2;
         extract_y12p_to_y8_strided(ctx->src, ctx->src_stride, dst_y, dst_stride, ew, eh, x_off_pairs);
     }
+    apply_preview_dpc_y8(ctx->cam, dst_y, dst_stride, ew, eh,
+                         ctx->roi_x + x_off_px, ctx->roi_y_plus_top,
+                         ctx->exp_us, ctx->gain_x10, ctx->bit_depth);
 }
 
 /* ---------------- Device discovery ---------------- */
@@ -1049,6 +1174,8 @@ static void *capture_loop(void *arg) {
                 } else {
                     extract_y12p_to_y8_strided(src, stride, work_buf.data, w, w, h, 0);
                 }
+                apply_preview_dpc_y8(cam, work_buf.data, w, w, h, rx, ry,
+                                     raw_hdr.exposure_us, raw_hdr.gain_db_x10, bd);
                 publish_frame(cam, &hdr, work_buf.data);
             }
         } else if (mode_id == 2 && cam->h264_enc.streaming) {
@@ -1057,7 +1184,10 @@ static void *capture_loop(void *arg) {
                 h264_enc_force_keyframe(&cam->h264_enc);
             }
             uint32_t top = (h - cam->h264_enc.enc_h) / 2;
-            PreviewFillCtx fctx = { src + (size_t)top * stride, stride, w, bd, cam->backend };
+            PreviewFillCtx fctx = {
+                cam, src + (size_t)top * stride, stride, w,
+                rx, ry + top, raw_hdr.exposure_us, raw_hdr.gain_db_x10, bd, cam->backend
+            };
             bool is_kf = false;
             size_t nal_len = 0;
             if (h264_enc_encode(&cam->h264_enc, fill_y_for_preview, &fctx,
@@ -1075,7 +1205,10 @@ static void *capture_loop(void *arg) {
             }
         } else if (mode_id == 3 && cam->mjpeg_enc.streaming) {
             /* Hardware JPEG/MJPEG encode via Hantro VPU (RK3399) */
-            PreviewFillCtx fctx = { src, stride, w, bd, cam->backend };
+            PreviewFillCtx fctx = {
+                cam, src, stride, w,
+                rx, ry, raw_hdr.exposure_us, raw_hdr.gain_db_x10, bd, cam->backend
+            };
             size_t jpg_len = 0;
             if (mjpeg_enc_encode(&cam->mjpeg_enc, fill_y_for_preview, &fctx,
                                  &work_buf.data, &work_buf.cap, &jpg_len)) {
@@ -1122,6 +1255,12 @@ static void *capture_loop(void *arg) {
 
 /* ---------------- Public API ---------------- */
 
+static uint32_t read_camera_serial(Camera *cam) {
+    uint32_t serial;
+    return i2c_ctrl_read_u32(&cam->i2c, REG_SERIAL_NUMBER, &serial) &&
+           serial != UINT32_MAX ? serial : 0;
+}
+
 bool camera_init(Camera *cam, char *err, size_t err_sz) {
     memset(cam, 0, sizeof(*cam));
     cam->video_fd = -1;
@@ -1136,10 +1275,12 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
     pthread_mutex_init(&cam->ctrl_mu, NULL);
     pthread_mutex_init(&cam->frame_mu, NULL);
     pthread_mutex_init(&cam->raw_mu, NULL);
+    pthread_mutex_init(&cam->dpc_mu, NULL);
     init_monotonic_cond(&cam->frame_cv);
     init_monotonic_cond(&cam->raw_cv);
 
     atomic_init(&cam->running, false);
+    atomic_init(&cam->preview_dpc_enabled, true);
     atomic_init(&cam->frame_seq_counter, 0);
     atomic_init(&cam->dropped_frames, 0);
     atomic_init(&cam->last_stream_frame_ns, 0);
@@ -1179,7 +1320,13 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
     cam->status.min_roi_height = 304;
     cam->status.format_cap_mask = 0x6; /* default: RAW10 + RAW12 */
 
+    cam->status.camera_serial = read_camera_serial(cam);
     uint32_t v = 0;
+    if (i2c_ctrl_read_u32(&cam->i2c, REG_MODEL_NAME, &v) && v == 0x8462) {
+        /* VEYE RAW-MIPI-IMX462M data sheet: analog only through 29.4 dB. */
+        cam->status.analog_gain_max_x10 = 294;
+        cam->status.analog_gain_step_x10 = 3;
+    }
     if (i2c_ctrl_read_u32(&cam->i2c, REG_FORMAT_CAP, &v) && (v & 0x6u)) {
         cam->status.format_cap_mask = v;
     }
@@ -1246,6 +1393,17 @@ void camera_shutdown(Camera *cam) {
 
     framebuf_free(&cam->latest_frame);
     framebuf_free(&cam->latest_raw_frame);
+    pthread_mutex_lock(&cam->dpc_mu);
+    free(cam->dpc_entries);
+    free(cam->dpc_bitset);
+    free(cam->dpc_active_coords);
+    free(cam->dpc_repaired_vals);
+    cam->dpc_entries = NULL;
+    cam->dpc_bitset = NULL;
+    cam->dpc_active_coords = NULL;
+    cam->dpc_repaired_vals = NULL;
+    cam->dpc_count = 0;
+    pthread_mutex_unlock(&cam->dpc_mu);
 }
 
 bool camera_start_capture(Camera *cam, char *err, size_t err_sz) {
@@ -1292,6 +1450,10 @@ void camera_get_status(Camera *cam, CameraStatus *out) {
     pthread_mutex_lock(&cam->ctrl_mu);
     if (cam->status.recovery == CAM_RECOVERY_OK) refresh_hw_telemetry_locked(cam);
     cam->status.dropped_frames = atomic_load(&cam->dropped_frames);
+    cam->status.preview_dpc_enabled = atomic_load(&cam->preview_dpc_enabled);
+    pthread_mutex_lock(&cam->dpc_mu);
+    cam->status.preview_dpc_pixels = (cam->dpc_bit_depth == cam->status.bit_depth) ? cam->dpc_count : 0;
+    pthread_mutex_unlock(&cam->dpc_mu);
     *out = cam->status;
     pthread_mutex_unlock(&cam->ctrl_mu);
 }
@@ -1429,12 +1591,32 @@ bool camera_get_latest_raw_frame(Camera *cam, FrameBuffer *out) {
     return ok;
 }
 
-bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
-                              FrameBuffer *out, char *err, size_t err_sz) {
+static bool capture_single_shot(Camera *cam, uint32_t exposure_us, double gain_db,
+                                const DarkShotIdentity *dark, FrameBuffer *out,
+                                char *err, size_t err_sz) {
     if (!lock_reconfiguration(cam, err, err_sz)) return false;
     uint32_t min_exp = cam->status.min_exposure_us ? cam->status.min_exposure_us : 100u;
     uint32_t max_exp = cam->status.max_exposure_us ? cam->status.max_exposure_us : 7600000u;
     double   max_g   = cam->status.max_gain_db > 0.0 ? cam->status.max_gain_db : 48.0;
+    if (dark) {
+        err[0] = '\0';
+        const CameraStatus *st = &cam->status;
+        unsigned gain_x10 = (unsigned)llround(gain_db * 10.0);
+        if (exposure_us < min_exp || exposure_us > max_exp || gain_db > max_g ||
+            !st->analog_gain_step_x10 || gain_x10 > st->analog_gain_max_x10 ||
+            gain_x10 % st->analog_gain_step_x10 || fabs(gain_db * 10.0 - gain_x10) > 0.001) {
+            snprintf(err, err_sz, "Dark exposure or analogue gain is outside camera capabilities");
+        } else if (st->roi_x || st->roi_y || st->width != st->sensor_width ||
+                   st->height != st->sensor_height || st->bit_depth != dark->bit_depth) {
+            snprintf(err, err_sz, "Dark capture requires full sensor ROI and the original bit depth");
+        } else if (dark->serial != st->camera_serial || read_camera_serial(cam) != dark->serial) {
+            snprintf(err, err_sz, "Camera serial changed or could not be read");
+        }
+        if (err[0]) {
+            pthread_mutex_unlock(&cam->reconfig_mu);
+            return false;
+        }
+    }
     exposure_us = clamp_u32(exposure_us, min_exp, max_exp);
     gain_db = clamp_dbl(gain_db, 0.0, max_g);
 
@@ -1512,7 +1694,9 @@ bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
             break;
         }
         double elapsed_ms = (double)(monotonic_ns() - t_start) / 1e6;
-        if (attempt == 0 && exposure_us >= 500000 && elapsed_ms < (exposure_us / 1000.0) * 0.4) {
+        /* Discard the first dark frame after configuring the sensor. */
+        if ((dark && attempt == 0) ||
+            (!dark && attempt == 0 && exposure_us >= 500000 && elapsed_ms < (exposure_us / 1000.0) * 0.4)) {
             cam_qbuf(cam, buf_idx);
             t_start = monotonic_ns();
             continue;
@@ -1521,6 +1705,11 @@ bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
         const uint8_t *src = (const uint8_t *)cam->buffers[buf_idx].start;
         const bool is_rkisp1 = (cam->backend == CAM_BACKEND_RKISP1);
         uint32_t max_raw = stride * h;
+        uint32_t required = is_rkisp1 ? (h - 1) * stride + w * 2 : max_raw;
+        if (dark && bytesused < required) {
+            snprintf(err, err_sz, "Incomplete dark RAW frame");
+            break;
+        }
         uint32_t payload_size = is_rkisp1 ? (w * h * 2) : (bytesused < max_raw ? bytesused : max_raw);
         uint64_t seq = atomic_fetch_add(&cam->frame_seq_counter, 1) + 1;
 
@@ -1531,6 +1720,17 @@ bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
             cam_qbuf(cam, buf_idx);
             snprintf(err, err_sz, "I2C readback failed for long-shot exposure/gain metadata");
             break;
+        }
+
+        if (dark) {
+            uint32_t delta = hw_exp > exposure_us ? hw_exp - exposure_us : exposure_us - hw_exp;
+            if (delta > (exposure_us / 100 > 100 ? exposure_us / 100 : 100) ||
+                hw_gain != (uint32_t)llround(gain_db * 10.0) ||
+                read_camera_serial(cam) != dark->serial) {
+                snprintf(err, err_sz, "Dark readback mismatch: exposure %u us, gain %.1f dB, or camera changed",
+                         hw_exp, hw_gain / 10.0);
+                break;
+            }
         }
 
         FrameHeader hdr;
@@ -1602,6 +1802,21 @@ restore:
     }
     pthread_mutex_unlock(&cam->reconfig_mu);
     return got;
+}
+
+bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
+                              FrameBuffer *out, char *err, size_t err_sz) {
+    return capture_single_shot(cam, exposure_us, gain_db, NULL, out, err, err_sz);
+}
+
+bool camera_capture_dark_shot(Camera *cam, uint32_t exposure_us, double gain_db,
+                             const DarkShotIdentity *identity, FrameBuffer *out,
+                             char *err, size_t err_sz) {
+    if (!isfinite(gain_db) || gain_db < 0.0 || gain_db > 100.0) {
+        snprintf(err, err_sz, "Invalid dark-shot gain");
+        return false;
+    }
+    return capture_single_shot(cam, exposure_us, gain_db, identity, out, err, err_sz);
 }
 
 void camera_request_keyframe(Camera *cam) {
@@ -1700,6 +1915,8 @@ void camera_poll_recovery(Camera *cam) {
     if (retry) {
         fprintf(stderr, "[recovery] %s. Restarting the VEYE camera.\n", manual ? "Remote reset" : "No frames");
         error = reboot_sensor(cam);
+        if (!error && saved.camera_serial && read_camera_serial(cam) != saved.camera_serial)
+            error = "Camera serial changed or could not be read after reset. Restart rawcamd after changing cameras";
         if (!error) error = restore_capture(cam, &saved);
         cam->last_recovery_ns = monotonic_ns();
     }
@@ -1719,4 +1936,51 @@ void camera_poll_recovery(Camera *cam) {
     pthread_mutex_unlock(&cam->ctrl_mu);
     pthread_mutex_unlock(&cam->reconfig_mu);
     fprintf(stderr, "[recovery] %s\n", error ? error : "Frame stream recovered");
+}
+
+bool camera_set_preview_dpc_map(Camera *cam, uint16_t bit_depth, float base_noise,
+                                float gain_slope, const BadPixelEntry *entries, uint32_t count) {
+    size_t max_px = (size_t)cam->status.sensor_width * (size_t)cam->status.sensor_height;
+    size_t words = (max_px + 31u) / 32u;
+    BadPixelEntry *new_entries = NULL;
+    uint32_t *new_bitset = NULL;
+    uint32_t *new_coords = NULL;
+    uint8_t  *new_vals = NULL;
+
+    if (count > 0 && words > 0) {
+        new_entries = (BadPixelEntry *)malloc((size_t)count * sizeof(BadPixelEntry));
+        new_bitset  = (uint32_t *)calloc(words, sizeof(uint32_t));
+        new_coords  = (uint32_t *)malloc((size_t)count * sizeof(uint32_t));
+        new_vals    = (uint8_t *)malloc((size_t)count * sizeof(uint8_t));
+        if (!new_entries || !new_bitset || !new_coords || !new_vals) {
+            free(new_entries);
+            free(new_bitset);
+            free(new_coords);
+            free(new_vals);
+            return false;
+        }
+        memcpy(new_entries, entries, (size_t)count * sizeof(BadPixelEntry));
+    }
+
+    pthread_mutex_lock(&cam->dpc_mu);
+    free(cam->dpc_entries);
+    free(cam->dpc_bitset);
+    free(cam->dpc_active_coords);
+    free(cam->dpc_repaired_vals);
+    cam->dpc_entries = new_entries;
+    cam->dpc_bitset = new_bitset;
+    cam->dpc_bitset_words = new_bitset ? words : 0;
+    cam->dpc_active_coords = new_coords;
+    cam->dpc_repaired_vals = new_vals;
+    cam->dpc_count = new_entries ? count : 0;
+    cam->dpc_bit_depth = bit_depth;
+    cam->dpc_base_noise = base_noise;
+    cam->dpc_gain_slope = gain_slope;
+    pthread_mutex_unlock(&cam->dpc_mu);
+    return true;
+}
+
+void camera_set_preview_dpc_enabled(Camera *cam, bool enabled) {
+    atomic_store(&cam->preview_dpc_enabled, enabled);
+    atomic_store(&cam->keyframe_req, true);
 }

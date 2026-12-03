@@ -11,8 +11,15 @@ import socket
 import sys
 from pathlib import Path
 
+from .calibration import (
+    BadPixelMap, DEFAULT_EXPOSURES, DEFAULT_FRAMES, DEFAULT_GAINS,
+    camera_identity, capture_dark_series, rebuild_from_dark_dir,
+)
 from .protocol import FLAG_KEYFRAME, HEADER_STRUCT, FrameHeader, PixelFormat, save_frame
-from .transport import ControlClient, _recv_exact, grab_long_shot, grab_lossless_snapshot
+from .transport import (
+    ControlClient, _recv_exact, fetch_bad_pixel_map, grab_long_shot,
+    grab_lossless_snapshot, store_bad_pixel_map,
+)
 
 
 def positive_int(value: str) -> int:
@@ -65,6 +72,11 @@ def roi_fields(value: str) -> dict[str, int]:
     return fields
 
 
+def dark_settings(exposures: str, gains: str) -> tuple[list[int], list[float]]:
+    return ([exposure_us(value.strip()) for value in exposures.split(",")],
+            [gain_db(value.strip()) for value in gains.split(",")])
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="rawcam", description="Control a rawcamd server and capture frames.", allow_abbrev=False,
@@ -99,6 +111,27 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                       help="gain for the long exposure (default: current target gain)")
     snap.add_argument("--snap-port", type=port_number, default=5602, metavar="PORT", help="snapshot port (default: 5602)")
 
+    snap.add_argument("--bad-pixels", metavar="MAP",
+                      help="correct hot pixels using 'server' (SoC map) or a local v3 map JSON path")
+
+    dark = commands.add_parser("dark", help="capture a dark RAW series (saved on SoC) and build a v3 hot-pixel map",
+                               allow_abbrev=False)
+    dark.add_argument("-o", "--output", type=Path, default=None,
+                      help="optional local directory to also save dark RAW frames and bad-pixels.json")
+    dark.add_argument("-e", "--exposures", default=DEFAULT_EXPOSURES, help="comma-separated integration times")
+    dark.add_argument("-g", "--gains", default=DEFAULT_GAINS, help="comma-separated analogue gains in dB")
+    dark.add_argument("-n", "--frames", type=int, choices=(3, 5, 7, 9), default=DEFAULT_FRAMES,
+                      help="frames per exposure and gain combination")
+    dark.add_argument("--confirm-dark", action="store_true", required=True, help="confirm the sensor is fully covered")
+    dark.add_argument("--local-only", action="store_true", help="skip SoC archive")
+    dark.add_argument("--snap-port", type=port_number, default=5602)
+
+    rebuild = commands.add_parser("dark-rebuild", help="rebuild a v3 bad-pixel map from an existing dark directory",
+                                  allow_abbrev=False)
+    rebuild.add_argument("dark_dir", type=Path, help="directory containing capture.json, frames.jsonl and .raw files")
+    rebuild.add_argument("--upload", action="store_true", help="upload the rebuilt v3 map to the SoC server")
+    rebuild.add_argument("--snap-port", type=port_number, default=5602)
+
     stream = commands.add_parser("stream", help="write the current H.264 or MJPEG stream to stdout", allow_abbrev=False)
     stream.add_argument("-n", "--frames", type=positive_int, metavar="N", help="stop after N frames")
     stream.add_argument("--stream-port", type=port_number, default=5601, metavar="PORT", help="stream port (default: 5601)")
@@ -116,6 +149,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             snap.error("--exposure must exceed 500ms; use 'set --exposure' for live exposure")
         if args.gain is not None and args.exposure is None:
             snap.error("--gain requires --exposure")
+    if args.command == "dark":
+        try:
+            args.exposures, args.gains = dark_settings(args.exposures, args.gains)
+        except (ValueError, argparse.ArgumentTypeError) as exc:
+            dark.error(str(exc))
     return args
 
 
@@ -125,6 +163,8 @@ def print_status(status: dict, as_json: bool) -> None:
         return
 
     print(f"{status['camera_model']} ({status['platform']})")
+    if status.get("camera_serial"):
+        print(f"Serial   {status['camera_serial']:08x}")
     print(f"Capture  {status['width']}x{status['height']}+{status['roi_x']}+{status['roi_y']}"
           f" RAW{status['bit_depth']}")
     print(f"Stream   {status['stream_mode']}  {status['measured_fps']:g} fps"
@@ -161,12 +201,33 @@ def control_command(args: argparse.Namespace) -> None:
 
 
 def snapshot_command(args: argparse.Namespace) -> None:
+    correction = None
+    if args.bad_pixels:
+        client = ControlClient()
+        try:
+            status = client.connect(args.host, args.control_port, args.timeout, read_timeout=args.timeout)
+        finally:
+            client.close()
+        if status.get("sensor_type") != "mono":
+            raise ValueError("Bad-pixel correction requires a monochrome camera")
+        identity = camera_identity(status, args.host, args.control_port)
+        if args.bad_pixels == "server":
+            data = fetch_bad_pixel_map(args.host, args.snap_port, identity["serial"], status["bit_depth"], args.timeout)
+            if data is None:
+                raise ValueError("No bad-pixel map stored on server for this camera and bit depth")
+            correction = BadPixelMap.from_server(data, identity, status["bit_depth"])
+        else:
+            correction = BadPixelMap(Path(args.bad_pixels), identity)
     if args.exposure is None:
         frame = grab_lossless_snapshot(args.host, args.snap_port, args.timeout)
     else:
         frame = grab_long_shot(args.host, args.exposure, args.gain, args.snap_port, timeout=args.timeout)
     if not frame.header.is_lossless:
         raise ValueError("server returned a preview frame for a lossless capture")
+    if correction:
+        if frame.header.bit_depth != correction.bit_depth:
+            raise ValueError("Snapshot RAW bit depth differs from the bad-pixel map")
+        frame = correction.apply(frame)
     if args.output == "-":
         sys.stdout.buffer.write(frame.payload)
         sys.stdout.buffer.flush()
@@ -174,6 +235,31 @@ def snapshot_command(args: argparse.Namespace) -> None:
         save_frame(frame, args.output)
     if frame.restore_warning:
         print(f"rawcam: warning: {frame.restore_warning}", file=sys.stderr)
+
+
+def dark_command(args: argparse.Namespace) -> None:
+    table, saved_path = capture_dark_series(
+        args.host, args.control_port, args.snap_port, args.exposures, args.gains, args.frames,
+        output=args.output, archive=not args.local_only, timeout=args.timeout,
+        progress=lambda done, total: print(f"Dark frames {done}/{total}", file=sys.stderr),
+    )
+    where = f" (local copy: {saved_path})" if saved_path else " (stored on SoC)"
+    print(f"Built v4 bad-pixel map: {table.pixel_count} hot pixels, "
+          f"noise={table.base_noise_dn:.2f}+{table.gain_noise_slope:.2f}*G DN{where}")
+
+
+def dark_rebuild_command(args: argparse.Namespace) -> None:
+    table, out_path = rebuild_from_dark_dir(args.dark_dir, write_json=True)
+    msg = (f"Rebuilt {out_path}: {table.pixel_count} hot pixels, "
+           f"noise={table.base_noise_dn:.2f}+{table.gain_noise_slope:.2f}*G DN")
+    if args.upload:
+        meta = json.loads((args.dark_dir / "capture.json").read_text(encoding="utf-8"))
+        serial = int(meta["camera"].get("serial", 0))
+        if not serial:
+            raise ValueError("Cannot upload map without a camera serial number in capture.json")
+        store_bad_pixel_map(args.host, args.snap_port, serial, table.bit_depth, table.to_bpx4(), timeout=args.timeout)
+        msg += f" (uploaded to {args.host}:{args.snap_port})"
+    print(msg)
 
 
 def stream_command(args: argparse.Namespace) -> None:
@@ -208,6 +294,10 @@ def main(argv: list[str] | None = None) -> int:
             control_command(args)
         elif args.command == "snap":
             snapshot_command(args)
+        elif args.command == "dark":
+            dark_command(args)
+        elif args.command == "dark-rebuild":
+            dark_rebuild_command(args)
         elif args.command == "stream":
             stream_command(args)
         return 0

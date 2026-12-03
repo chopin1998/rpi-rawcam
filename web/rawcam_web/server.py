@@ -17,6 +17,7 @@ import numpy as np
 from aiohttp import web
 from PIL import Image
 
+from .bad_pixels import WebBadPixelMap, fetch_bpx4_from_server
 from .fmp4 import H264Fmp4Remuxer
 from .protocol import (
     FLAG_KEYFRAME,
@@ -44,6 +45,95 @@ class RawcamWebApp:
         self._captures: dict[str, tuple[FramePacket, bytes]] = {}
         self._capture_order: list[str] = []
 
+        # Background-loaded SoC bad-pixel map + foreground pause/resume switch
+        self._bp_map: WebBadPixelMap | None = None
+        self._bp_key: tuple[int, int] | None = None
+        self._bp_enabled: bool = True
+        self._bp_loading: bool = False
+        self._bp_error: str = ""
+        self._bp_task: asyncio.Task | None = None
+
+    def _bp_state_dict(self) -> dict[str, Any]:
+        return {
+            "loaded": self._bp_map is not None,
+            "loading": self._bp_loading,
+            "enabled": self._bp_enabled,
+            "count": self._bp_map.pixel_count if self._bp_map is not None else 0,
+            "bit_depth": self._bp_map.bit_depth if self._bp_map is not None else None,
+            "error": self._bp_error,
+        }
+
+    def _schedule_bp_load(self, status: dict[str, Any], *, force: bool = False) -> None:
+        if (not status.get("bad_pixel_map_storage") or
+                status.get("bad_pixel_map_version") != 4 or
+                status.get("sensor_type") != "mono"):
+            return
+        serial = int(status.get("camera_serial", 0))
+        bit_depth = int(status.get("bit_depth", 0))
+        if not serial or bit_depth not in (10, 12):
+            return
+        key = (serial, bit_depth)
+        if not force and key == self._bp_key:
+            return
+        if self._bp_task is not None and not self._bp_task.done():
+            return
+        self._bp_key = key
+        self._bp_loading = True
+        self._bp_error = ""
+        width = int(status.get("sensor_width", 0))
+        height = int(status.get("sensor_height", 0))
+        self._bp_task = asyncio.create_task(self._load_bp_background(key, width, height))
+
+    async def _load_bp_background(self, key: tuple[int, int], width: int, height: int) -> None:
+        serial, bit_depth = key
+        try:
+            data = await asyncio.to_thread(
+                fetch_bpx4_from_server, self.cam_host, self.snap_port, serial, bit_depth,
+            )
+            if key != self._bp_key:
+                return
+            if data is None:
+                self._bp_map = None
+                self._bp_error = ""
+            else:
+                self._bp_map = WebBadPixelMap(data, width, height, bit_depth)
+                self._bp_error = ""
+        except Exception as exc:
+            if key == self._bp_key:
+                self._bp_error = str(exc)
+                self._bp_key = None
+        finally:
+            self._bp_loading = False
+
+    async def handle_bad_pixels_status(self, _request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, **self._bp_state_dict()})
+
+    async def handle_bad_pixels_toggle(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        if "enabled" in body:
+            self._bp_enabled = bool(body["enabled"])
+        else:
+            self._bp_enabled = not self._bp_enabled
+        try:
+            await asyncio.to_thread(
+                send_control_cmd, self.cam_host, self.ctrl_port,
+                {"cmd": "set_preview_dpc", "enabled": int(self._bp_enabled)},
+            )
+        except Exception:
+            pass
+        return web.json_response({"ok": True, **self._bp_state_dict()})
+
+    async def handle_bad_pixels_reload(self, _request: web.Request) -> web.Response:
+        try:
+            st = await asyncio.to_thread(send_control_cmd, self.cam_host, self.ctrl_port, {"cmd": "get_status"})
+            self._schedule_bp_load(st, force=True)
+            return web.json_response({"ok": True, **self._bp_state_dict()})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
     def _store_capture(self, frame: FramePacket, preview_jpg: bytes) -> str:
         cid = uuid.uuid4().hex[:12]
         self._captures[cid] = (frame, preview_jpg)
@@ -59,7 +149,8 @@ class RawcamWebApp:
     async def handle_status(self, _request: web.Request) -> web.Response:
         try:
             st = await asyncio.to_thread(send_control_cmd, self.cam_host, self.ctrl_port, {"cmd": "get_status"})
-            return web.json_response({"ok": True, "status": st})
+            self._schedule_bp_load(st)
+            return web.json_response({"ok": True, "status": st, "bad_pixels": self._bp_state_dict()})
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=502)
 
@@ -98,6 +189,9 @@ class RawcamWebApp:
                 gain_db=gain_db,
             )
             dt = time.monotonic() - t0
+            repaired_count = 0
+            if self._bp_enabled and self._bp_map is not None:
+                frame, repaired_count = await asyncio.to_thread(self._bp_map.correct, frame)
             arr = await asyncio.to_thread(unpack_to_u16, frame)
             preview_jpg = await asyncio.to_thread(encode_preview_jpeg, arr, frame.header.bit_depth, True)
             cid = self._store_capture(frame, preview_jpg)
@@ -113,6 +207,7 @@ class RawcamWebApp:
                 "lossless": frame.header.is_lossless,
                 "exposure_us": frame.header.exposure_us,
                 "gain_db": round(frame.header.gain_db_x10 / 10.0, 1),
+                "hot_pixels_corrected": repaired_count,
                 "min": int(arr.min()),
                 "max": int(arr.max()),
                 "mean": round(float(arr.mean()), 1),
@@ -169,6 +264,9 @@ class RawcamWebApp:
                 exposure_us=int(exp_q) if exp_q else None,
                 gain_db=float(gain_q) if gain_q is not None else None,
             )
+            repaired_count = 0
+            if self._bp_enabled and self._bp_map is not None:
+                frame, repaired_count = await asyncio.to_thread(self._bp_map.correct, frame)
             data, ctype, ext = await asyncio.to_thread(encode_lossless_bytes, frame, fmt)
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             fname = f"rawcam_{frame.header.width}x{frame.header.height}_RAW{frame.header.bit_depth}_{frame.header.pixel_format.name}_{ts}.{ext}"
@@ -179,6 +277,7 @@ class RawcamWebApp:
                     "Content-Disposition": f'attachment; filename="{fname}"',
                     "X-Rawcam-Exposure-Us": str(frame.header.exposure_us),
                     "X-Rawcam-Gain-Db": f"{frame.header.gain_db_x10 / 10.0:.1f}",
+                    "X-Rawcam-HotPixels-Corrected": str(repaired_count),
                     "X-Rawcam-Warning": frame.restore_warning,
                 },
             )
@@ -309,6 +408,9 @@ class RawcamWebApp:
         app = web.Application()
         app.router.add_get("/", self.handle_index)
         app.router.add_get("/api/status", self.handle_status)
+        app.router.add_get("/api/bad-pixels", self.handle_bad_pixels_status)
+        app.router.add_post("/api/bad-pixels/toggle", self.handle_bad_pixels_toggle)
+        app.router.add_post("/api/bad-pixels/reload", self.handle_bad_pixels_reload)
         app.router.add_post("/api/cmd", self.handle_cmd)
         app.router.add_post("/api/capture", self.handle_capture_json)
         app.router.add_get("/api/capture/{cid}/preview.jpg", self.handle_capture_preview)

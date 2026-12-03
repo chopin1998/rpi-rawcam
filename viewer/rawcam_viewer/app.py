@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import datetime
 import math
 import os
@@ -16,7 +17,10 @@ from PySide6.QtCore import QPoint, QSettings, QSignalBlocker, QSize, Qt, QTimer,
 from PySide6.QtGui import QCursor, QKeySequence, QShortcut, QSurfaceFormat
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -39,9 +43,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .calibration import BadPixelMap, DEFAULT_EXPOSURES, DEFAULT_FRAMES, DEFAULT_GAINS, camera_identity
+from .cli import dark_settings
 from .client import (
+    BadPixelMapLoader,
     ControlClient,
     ControlWorker,
+    DarkCaptureWorker,
     LongShotWorker,
     StreamReceiver,
     grab_lossless_snapshot,
@@ -330,6 +338,13 @@ class MainWindow(QMainWindow):
         self._ctrl_worker: ControlWorker | None = None
         self._stream: StreamReceiver | None = None
         self._long_shot_worker: LongShotWorker | None = None
+        self._dark_worker: DarkCaptureWorker | None = None
+        self._map_loader: BadPixelMapLoader | None = None
+        self._close_after_dark = False
+        self._bad_pixels: BadPixelMap | None = None
+        self._bad_pixel_identity: dict | None = None
+        self._server_map_key: tuple[int, int] | None = None
+        self._pre_correction_mode: str | None = None
         self._showing_still: bool = False
         self._still_frame: FramePacket | None = None
         self._latest_frame: FramePacket | None = None
@@ -444,9 +459,21 @@ class MainWindow(QMainWindow):
         self._update_display_params()
 
     def _sync_display_range(self, max_value: int) -> None:
-        if max_value != self.white_spin.maximum():
+        old_max = self.white_spin.maximum()
+        if max_value != old_max and old_max > 0:
+            # Scale current black/white proportionally across 8-bit (255) <-> 10/12-bit (1023/4095)
+            # so switching between MJPEG/H.264 and lossless RAW never causes a brightness jump.
+            scale = max_value / old_max
+            new_b = min(max_value - 1, max(0, int(round(self.black_spin.value() * scale))))
+            new_w = min(max_value, max(new_b + 1, int(round(self.white_spin.value() * scale))))
+            self._updating_ui = True
+            self.black_spin.setMaximum(max(max_value - 1, 1))
+            self.white_spin.setMaximum(max_value)
+            self.black_spin.setValue(new_b)
+            self.white_spin.setValue(new_w)
+            self._updating_ui = False
             self._save_stretch()
-            self._restore_stretch(max_value)
+            self._update_display_params()
 
     def _restore_camera_profile(self, worker: ControlWorker, status: dict[str, Any], key: str) -> None:
         saved = self._settings.value(key, {})
@@ -563,6 +590,29 @@ class MainWindow(QMainWindow):
         self.reset_camera_btn.setEnabled(False)
         self.reset_camera_btn.clicked.connect(self._reset_camera)
         view_bar.addWidget(self.reset_camera_btn)
+
+        self.dark_btn = QPushButton("Capture Dark Frames")
+        self.dark_btn.setEnabled(False)
+        self.dark_btn.clicked.connect(self._capture_dark)
+        view_bar.addWidget(self.dark_btn)
+
+        self.bad_pixels_btn = QPushButton("Bad Pixels")
+        self.bad_pixels_btn.setEnabled(False)
+        pixel_menu = QMenu(self.bad_pixels_btn)
+        self.bad_pixels_enabled = pixel_menu.addAction("Apply correction")
+        self.bad_pixels_enabled.setCheckable(True)
+        self.bad_pixels_enabled.setEnabled(False)
+        self.bad_pixels_enabled.toggled.connect(self._toggle_bad_pixel_mode)
+        self.bad_pixel_markers = pixel_menu.addAction("Mark hot pixels (works without Apply)")
+        self.bad_pixel_markers.setCheckable(True)
+        self.bad_pixel_markers.setChecked(False)
+        self.bad_pixel_markers.setEnabled(False)
+        self.bad_pixel_markers.toggled.connect(self._toggle_bad_pixel_mode)
+        pixel_menu.addSeparator()
+        self.reload_map_action = pixel_menu.addAction("Reload from server (background)", self._reload_server_bad_pixel_map)
+        pixel_menu.addAction("Load local map…", self._load_bad_pixel_map)
+        self.bad_pixels_btn.setMenu(pixel_menu)
+        view_bar.addWidget(self.bad_pixels_btn)
 
         view_bar.addStretch()
         self.fit_btn = QPushButton("Fit")
@@ -879,9 +929,16 @@ class MainWindow(QMainWindow):
         self.recovery_lbl = QLabel("")
         self.recovery_lbl.hide()
         self.stats_lbl = QLabel("")
+        self.pixel_fits_lbl = QLabel("")
+        self.pixel_fits_lbl.setToolTip("Hot pixels detected/repaired for the current frame")
+        self.cursor_dn_lbl = QLabel("")
+        self.cursor_dn_lbl.setToolTip("Cursor RAW pixel coordinates and DN value")
+        self.status_bar.addPermanentWidget(self.cursor_dn_lbl)
+        self.status_bar.addPermanentWidget(self.pixel_fits_lbl)
         self.status_bar.addWidget(self.status_lbl, stretch=1)
         self.status_bar.addPermanentWidget(self.recovery_lbl)
         self.status_bar.addPermanentWidget(self.stats_lbl)
+        self.canvas.cursor_pixel_changed.connect(self._on_cursor_pixel_changed)
         self.status_bar.setSizeGripEnabled(False)
         # Wayland clients cannot position a top-level window. Only expose edges
         # that can keep their opposite side anchored on that backend.
@@ -1021,13 +1078,296 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._place_resize_handles()
 
+    def _on_cursor_pixel_changed(self, info) -> None:
+        if info is None:
+            self.cursor_dn_lbl.clear()
+            return
+        x, y, sx, sy, dn, fmt = info
+        val_tag = "Y8" if fmt == PixelFormat.Y8_PREVIEW else "DN"
+        if (sx, sy) != (x, y):
+            self.cursor_dn_lbl.setText(f"XY ({x}, {y}) [Sensor {sx}, {sy}] · {val_tag}: {dn}")
+        else:
+            self.cursor_dn_lbl.setText(f"XY ({x}, {y}) · {val_tag}: {dn}")
+
     def _display_frame(self, frame: FramePacket) -> None:
         dimensions = (frame.header.width, frame.header.height)
-        self.canvas.set_frame(frame)
+        repairs = None
+        apply_on = self.bad_pixels_enabled.isChecked()
+        mark_on = self.bad_pixel_markers.isChecked()
+        if self._bad_pixels is not None and (apply_on or mark_on):
+            if frame.header.is_lossless and frame.header.bit_depth == self._bad_pixels.bit_depth:
+                frame, repairs = self._bad_pixels.correct(frame, apply=apply_on)
+                count = len(repairs.x) if repairs is not None else 0
+                if apply_on:
+                    self.pixel_fits_lbl.setText(f"Hot pixels: {count}/{self._bad_pixels.pixel_count}")
+                else:
+                    self.pixel_fits_lbl.setText(f"Hot pixels (mark only): {count}/{self._bad_pixels.pixel_count}")
+            elif apply_on and not mark_on and self._last_status.get("preview_dpc_pixels", 0) > 0:
+                self.pixel_fits_lbl.setText(f"Hot pixels: HW stream DPC ({self._bad_pixels.pixel_count})")
+            else:
+                self.pixel_fits_lbl.setText("Hot pixels: waiting for lossless RAW")
+        elif self._bad_pixels is not None:
+            self.pixel_fits_lbl.setText(f"Hot pixels: paused ({self._bad_pixels.pixel_count})")
+        else:
+            self.pixel_fits_lbl.clear()
+        self.canvas.set_frame(frame, repairs if mark_on else None)
         if dimensions != self._layout_frame_size:
             self._layout_frame_size = dimensions
             self.frame_ratio = dimensions[0] / dimensions[1]
             self._size_to_layout(self.width())
+
+    def _correct_raw(self, frame: FramePacket) -> FramePacket:
+        if self._bad_pixels is not None and self.bad_pixels_enabled.isChecked():
+            return self._bad_pixels.apply(frame)
+        return frame
+
+    def _refresh_corrected_display(self) -> None:
+        if self._latest_frame is not None and self._ctrl.connected:
+            self._display_frame(self._latest_frame)
+
+    def _toggle_bad_pixel_mode(self, _checked: bool = False) -> None:
+        if not self._ctrl.connected or self._ctrl_worker is None:
+            return
+        apply_on = self.bad_pixels_enabled.isChecked()
+        mark_on = self.bad_pixel_markers.isChecked()
+        if (apply_on or mark_on) and self._bad_pixels is not None:
+            depth = self._last_status.get("bit_depth")
+            if depth != self._bad_pixels.bit_depth:
+                with QSignalBlocker(self.bad_pixels_enabled):
+                    self.bad_pixels_enabled.setChecked(False)
+                with QSignalBlocker(self.bad_pixel_markers):
+                    self.bad_pixel_markers.setChecked(False)
+                self.status_lbl.setText(f"Select RAW{self._bad_pixels.bit_depth} to use this bad-pixel map.")
+                self._refresh_corrected_display()
+                return
+
+        # Toggle real-time Y8 DPC inside rawcamd for MJPEG / H.264 / preview8 streams
+        self._ctrl_worker.enqueue({"cmd": "set_preview_dpc", "enabled": int(apply_on)}, sync_inputs=False)
+
+        # Only 'Mark hot pixels' requires switching compressed preview to 12-bit lossless;
+        # 'Apply correction' alone works natively on both compressed HW streams and lossless RAW!
+        need_lossless = mark_on and self._bad_pixels is not None
+        if need_lossless:
+            mode = self.stream_mode_combo.currentData()
+            if mode != "lossless" and "lossless" in self._available_stream_modes:
+                self._pre_correction_mode = mode
+                self._select_correction_stream("lossless")
+        elif self._pre_correction_mode is not None:
+            self._select_correction_stream(self._pre_correction_mode)
+            self._pre_correction_mode = None
+
+        depth = self._last_status.get("bit_depth")
+        if apply_on and mark_on:
+            self.status_lbl.setText(f"Bad-pixel correction + markers enabled · RAW{depth}")
+        elif apply_on:
+            self.status_lbl.setText(f"Bad-pixel correction enabled (HW stream + RAW{depth})")
+        elif mark_on:
+            self.status_lbl.setText(f"Bad-pixel mark-only mode enabled (no repair) · RAW{depth}")
+        else:
+            self.status_lbl.setText("Bad-pixel correction & markers off.")
+        self._refresh_corrected_display()
+
+    def _select_correction_stream(self, mode: str) -> None:
+        self._populate_stream_modes(self._available_stream_modes, current_mode=mode)
+        self._ctrl_worker.enqueue({"cmd": "set_stream_mode", "mode": mode}, sync_inputs=False)
+
+    def _set_bad_pixel_map(self, table: BadPixelMap, identity: dict, source: str) -> None:
+        self._bad_pixels = table
+        self._bad_pixel_identity = identity
+        self.bad_pixels_enabled.setEnabled(True)
+        self.bad_pixel_markers.setEnabled(True)
+        self.bad_pixels_btn.setToolTip(
+            f"{source} · RAW{table.bit_depth} · {table.pixel_count} hot pixels"
+        )
+        if (self.bad_pixels_enabled.isChecked() or self.bad_pixel_markers.isChecked()) and \
+                self._last_status.get("bit_depth") != table.bit_depth:
+            self.bad_pixels_enabled.setChecked(False)
+            self.bad_pixel_markers.setChecked(False)
+        self._refresh_corrected_display()
+
+    def _sync_server_bad_pixel_map(self, status: dict, *, force: bool = False) -> None:
+        if not self._ctrl.connected or status.get("sensor_type") != "mono":
+            return
+        if not status.get("bad_pixel_map_storage"):
+            if force:
+                self.status_lbl.setText("Camera server does not have bad-pixel map storage enabled.")
+            return
+        ver = status.get("bad_pixel_map_version")
+        if ver != 4:
+            msg = f"Camera server uses bad-pixel map v{ver} (needs v4 — rebuild & redeploy server)"
+            self.bad_pixels_btn.setToolTip(msg)
+            if force:
+                self.status_lbl.setText(msg)
+            return
+        host = self.host_edit.text().strip()
+        identity = camera_identity(status, host, self.ctrl_port_spin.value())
+        key = identity["serial"], status["bit_depth"]
+        if not force and key == self._server_map_key:
+            return
+        if self._map_loader is not None and self._map_loader.isRunning():
+            return
+        self._server_map_key = key
+        self.bad_pixels_btn.setToolTip("Loading bad-pixel map from camera server…")
+        loader = BadPixelMapLoader(
+            host, self.stream_port_spin.value() + 1, identity, key[1], key, self,
+        )
+        loader.loaded.connect(self._on_server_map_loaded)
+        loader.failed.connect(self._on_server_map_failed)
+        loader.finished.connect(self._on_server_map_finished)
+        self._map_loader = loader
+        loader.start()
+
+    def _reload_server_bad_pixel_map(self) -> None:
+        if not self._ctrl.connected or not self._last_status:
+            return
+        self.status_lbl.setText("Reloading bad-pixel map from camera server in background…")
+        self._sync_server_bad_pixel_map(self._last_status, force=True)
+
+    def _on_server_map_loaded(self, key: tuple[int, int], table: BadPixelMap | None, identity: dict) -> None:
+        if not self._ctrl.connected or key != self._server_map_key:
+            return
+        if table is not None:
+            self._set_bad_pixel_map(table, identity, "Camera server (SoC)")
+            if self._last_status.get("preview_dpc") is not None:
+                with QSignalBlocker(self.bad_pixels_enabled):
+                    self.bad_pixels_enabled.setChecked(bool(self._last_status.get("preview_dpc")))
+                self._refresh_corrected_display()
+            self.status_lbl.setText(
+                f"Loaded bad-pixel map from server · RAW{table.bit_depth} · {table.pixel_count} hot pixels"
+            )
+        elif self._bad_pixels is not None and self._bad_pixels.bit_depth != key[1]:
+            self._clear_bad_pixel_map()
+            self.status_lbl.setText(f"No v4 bad-pixel map stored on SoC for RAW{key[1]}.")
+        else:
+            msg = f"No v4 bad-pixel map stored on SoC for RAW{key[1]} — capture dark frames or upload one."
+            self.bad_pixels_btn.setToolTip(msg)
+            self.status_lbl.setText(msg)
+
+    def _on_server_map_failed(self, key: tuple[int, int], msg: str) -> None:
+        if key == self._server_map_key:
+            self.bad_pixels_btn.setToolTip(f"Could not load map from camera server: {msg}")
+            self._server_map_key = None
+
+    def _on_server_map_finished(self) -> None:
+        loader = self._map_loader
+        self._map_loader = None
+        if loader is not None:
+            loader.deleteLater()
+
+    def _clear_bad_pixel_map(self) -> None:
+        self._bad_pixels = None
+        self._bad_pixel_identity = None
+        self.bad_pixels_enabled.setChecked(False)
+        self.bad_pixels_enabled.setEnabled(False)
+        self.bad_pixel_markers.setChecked(False)
+        self.bad_pixel_markers.setEnabled(False)
+        self.bad_pixels_btn.setToolTip("")
+        self.pixel_fits_lbl.clear()
+
+    def _load_bad_pixel_map(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Load Bad-Pixel Map", "", "Bad-pixel map (*.json)")
+        if not path or not self._ctrl.connected:
+            return
+        self._load_local_bad_pixel_map(Path(path))
+
+    def _load_local_bad_pixel_map(self, path: Path) -> None:
+        try:
+            identity = camera_identity(self._last_status, self.host_edit.text().strip(), self.ctrl_port_spin.value())
+            table = BadPixelMap(path, identity)
+        except (OSError, ValueError, OverflowError) as exc:
+            QMessageBox.warning(self, "Bad-Pixel Map", str(exc))
+            return
+        self._set_bad_pixel_map(table, identity, "Local map")
+
+    def _dark_capture_completed(self, table: BadPixelMap, saved_path: Path | None) -> None:
+        if self._ctrl.connected:
+            identity = camera_identity(self._last_status, self.host_edit.text().strip(), self.ctrl_port_spin.value())
+            self._set_bad_pixel_map(table, identity, "Camera server (SoC)")
+        where = f" (also saved to {saved_path})" if saved_path else " (stored on SoC)"
+        self.status_lbl.setText(f"Dark calibration complete: {table.pixel_count} hot pixels{where}")
+
+    def _capture_dark(self) -> None:
+        if self._dark_worker is not None:
+            self._dark_worker.requestInterruption()
+            self.dark_btn.setEnabled(False)
+            self.status_lbl.setText("Stopping after the current dark frame…")
+            return
+        if not self._ctrl.connected or (self._long_shot_worker and self._long_shot_worker.isRunning()):
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Dark RAW Calibration (SoC)")
+        form = QFormLayout(dialog)
+        instructions = QLabel(
+            "Cover the lens or sensor completely. Dark frames and the bad-pixel map "
+            "are stored directly on the camera SoC."
+        )
+        instructions.setWordWrap(True)
+        form.addRow(instructions)
+        exp = QLineEdit(DEFAULT_EXPOSURES)
+        gain = QLineEdit(DEFAULT_GAINS)
+        count = QComboBox()
+        for n in (3, 5, 7, 9):
+            count.addItem(str(n), n)
+        count.setCurrentText(str(DEFAULT_FRAMES))
+        form.addRow("Integration times", exp)
+        form.addRow("Analogue gain (dB)", gain)
+        form.addRow("Frames per setting", count)
+        save_local = QCheckBox("Also save a local copy of dark RAW frames on this PC")
+        save_local.setChecked(False)
+        form.addRow(save_local)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Covered — Start")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            exposures, gains = dark_settings(exp.text(), gain.text())
+        except (ValueError, argparse.ArgumentTypeError) as exc:
+            QMessageBox.warning(self, "Dark RAW Capture", str(exc))
+            return
+        output: Path | None = None
+        if save_local.isChecked():
+            folder = QFileDialog.getExistingDirectory(self, "Choose Parent Folder for Local Dark RAW Copy")
+            if not folder or not self._ctrl.connected:
+                return
+            output = Path(folder) / datetime.datetime.now().strftime("dark_%Y%m%d_%H%M%S_%f")
+        self._spot_job = None
+        for timer in (self._exp_timer, self._gain_timer, self._fps_timer):
+            timer.stop()
+        for widget in (self.connect_btn, self.save_btn, self.preview, self.stream_mode_combo):
+            widget.setEnabled(False)
+        self.dark_btn.setText("Stop Dark Capture")
+        worker = DarkCaptureWorker(
+            self.host_edit.text().strip(), self.ctrl_port_spin.value(), self.stream_port_spin.value() + 1,
+            exposures, gains, count.currentData(),
+            output=output, archive=bool(self._last_status.get("dark_archive_available")), parent=self,
+        )
+        worker.progress.connect(self._dark_progress)
+        worker.completed.connect(self._dark_capture_completed)
+        worker.failed.connect(lambda msg: self.status_lbl.setText(f"Dark capture: {msg}"))
+        worker.finished.connect(self._dark_finished)
+        self._dark_worker = worker
+        self.status_lbl.setText("Preparing dark capture…")
+        worker.start()
+
+    def _dark_progress(self, done: int, total: int) -> None:
+        if self._dark_worker is not None and not self._dark_worker.isInterruptionRequested():
+            self.status_lbl.setText(f"Captured {done}/{total} dark frames")
+
+    def _dark_finished(self) -> None:
+        worker = self._dark_worker
+        self._dark_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        for widget in (self.connect_btn, self.save_btn, self.preview, self.stream_mode_combo):
+            widget.setEnabled(True)
+        self.dark_btn.setText("Capture Dark Frames")
+        self.dark_btn.setEnabled(self._ctrl.connected and bool(self._last_status.get("analog_gain_step_x10")))
+        if self._close_after_dark:
+            self.close()
 
     # --- Log slider mapping for exposure (0.05 ms .. 500 ms) ---
     @staticmethod
@@ -1134,19 +1474,47 @@ class MainWindow(QMainWindow):
 
         self._poll_timer.start()
         self.connect_btn.setText("Disconnect")
+        self.host_edit.setReadOnly(True)
+        self.ctrl_port_spin.setReadOnly(True)
+        self.stream_port_spin.setReadOnly(True)
+        self.dark_btn.setEnabled(bool(st.get("analog_gain_step_x10")))
+        self.bad_pixels_btn.setEnabled(st.get("sensor_type") == "mono")
         sw = int(st.get("sensor_width", st.get("width", 0)))
         sh = int(st.get("sensor_height", st.get("height", 0)))
         stype = st.get("sensor_type", "mono")
         plat = st.get("platform", "")
         meta = f"{stype}, {sw}×{sh}" + (f", {plat}" if plat else "")
-        self.status_lbl.setText(f"Connected to {host} — {st.get('camera_model', 'RAWCam')} ({meta})")
+        map_message = f" · Bad-pixel map loaded ({self._bad_pixels.pixel_count} pixels)" if self._bad_pixels is not None else ""
+        self.status_lbl.setText(f"Connected to {host} — {st.get('camera_model', 'RAWCam')} ({meta}){map_message}")
 
     def _disconnect(self) -> None:
+        if self._dark_worker is not None:
+            self._dark_worker.requestInterruption()
+        self._bad_pixels = None
+        self._bad_pixel_identity = None
+        self._server_map_key = None
+        self.pixel_fits_lbl.clear()
+        self.cursor_dn_lbl.clear()
+        self.bad_pixels_btn.setToolTip("")
+        saved_stream_mode = self._pre_correction_mode
+        self._pre_correction_mode = None
+        with QSignalBlocker(self.bad_pixels_enabled):
+            self.bad_pixels_enabled.setChecked(False)
+        with QSignalBlocker(self.bad_pixel_markers):
+            self.bad_pixel_markers.setChecked(False)
+        self.bad_pixel_markers.setEnabled(False)
+        self.bad_pixels_enabled.setEnabled(False)
+        self.bad_pixels_btn.setEnabled(False)
+        self.dark_btn.setEnabled(False)
+        self.host_edit.setReadOnly(False)
+        self.ctrl_port_spin.setReadOnly(False)
+        self.stream_port_spin.setReadOnly(False)
+        self._latest_frame = None
         if self._camera_profile_key is not None:
-            self._settings.setValue(
-                self._camera_profile_key,
-                {field: self._last_status[field] for field in self._CAMERA_FIELDS if field in self._last_status},
-            )
+            settings = {field: self._last_status[field] for field in self._CAMERA_FIELDS if field in self._last_status}
+            if saved_stream_mode is not None:
+                settings["stream_mode"] = saved_stream_mode
+            self._settings.setValue(self._camera_profile_key, settings)
             self._camera_profile_key = None
         self._pending_snapshot = None
         self._recovery_state = None
@@ -1180,6 +1548,8 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText(f"Stream lost: {msg}")
 
     def _reset_camera(self) -> None:
+        if self._dark_worker is not None:
+            return
         if self._ctrl_worker is None or self._recovery_state not in ("ok", "failed"):
             return
         self._show_recovery_status({**self._last_status, "camera_recovery": "pending"})
@@ -1581,6 +1951,9 @@ class MainWindow(QMainWindow):
         if self._updating_ui or self._ctrl_worker is None or not self._ctrl.connected:
             return
         mode = self.stream_mode_combo.currentData()
+        self._pre_correction_mode = None
+        if self.bad_pixels_enabled.isChecked() and mode != "lossless":
+            self.status_lbl.setText("Compressed preview selected. Bad-pixel correction still applies to RAW captures.")
         self._ctrl_worker.enqueue({"cmd": "set_stream_mode", "mode": mode}, sync_inputs=False)
 
     def _poll_status(self) -> None:
@@ -1590,6 +1963,14 @@ class MainWindow(QMainWindow):
 
     def _apply_status_to_ui(self, st: dict[str, Any], sync_inputs: bool) -> None:
         self._last_status = st
+        if self._bad_pixel_identity is not None:
+            identity = camera_identity(st, self.host_edit.text().strip(), self.ctrl_port_spin.value())
+            if identity != self._bad_pixel_identity:
+                self._clear_bad_pixel_map()
+        if (self._bad_pixels is not None and self.bad_pixels_enabled.isChecked() and
+                st.get("bit_depth") != self._bad_pixels.bit_depth):
+            self.bad_pixels_enabled.setChecked(False)
+            self.status_lbl.setText(f"Select RAW{self._bad_pixels.bit_depth} to use this bad-pixel map.")
         self._show_recovery_status(st)
         act_exp_us = st.get("actual_exposure_us", 0)
         self.actual_exp_lbl.setText(f"HW: {act_exp_us / 1000.0:.2f} ms")
@@ -1654,6 +2035,7 @@ class MainWindow(QMainWindow):
             if idx >= 0:
                 self.stream_mode_combo.setCurrentIndex(idx)
             self._updating_ui = False
+        self._sync_server_bad_pixel_map(st)
 
     # --- Display controls & saving ---
     def _update_display_params(self) -> None:
@@ -1728,7 +2110,10 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            saved = save_frame(frame, path)
+            if (self._bad_pixels is not None and self.bad_pixels_enabled.isChecked() and
+                    frame.header.bit_depth != self._bad_pixels.bit_depth):
+                raise ValueError("Snapshot RAW bit depth differs from the bad-pixel map")
+            saved = save_frame(self._correct_raw(frame), path)
             self.status_lbl.setText(
                 f"Saved lossless {frame.header.bit_depth}-bit ({frame.header.width}×{frame.header.height}) to {saved}"
             )
@@ -1736,6 +2121,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save Error", str(exc))
 
     def closeEvent(self, event) -> None:
+        if self._dark_worker is not None:
+            self._close_after_dark = True
+            self._dark_worker.requestInterruption()
+            event.ignore()
+            return
         self.shortcut_resize.hide()
         self._disconnect()
         self._save_preferences()

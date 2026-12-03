@@ -8,6 +8,8 @@ build/
 
 # C++ build artifacts & runtime logs
 server/bin/
+server/dark/
+viewer/dark_raw/
 drivers/rk3399/.work-*/
 drivers/rk3399/out/
 drivers/rpi/.work-*/

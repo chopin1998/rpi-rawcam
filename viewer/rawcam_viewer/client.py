@@ -7,13 +7,15 @@ import socket
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import av
 from PySide6.QtCore import QThread, Signal
 
+from .calibration import BadPixelMap, capture_dark_series
 from .protocol import FrameHeader, FramePacket, HEADER_STRUCT, PixelFormat
-from .transport import ControlClient, _recv_exact, grab_long_shot, grab_lossless_snapshot
+from .transport import ControlClient, _recv_exact, fetch_bad_pixel_map, grab_long_shot, grab_lossless_snapshot
 
 
 class LongShotWorker(QThread):
@@ -34,6 +36,61 @@ class LongShotWorker(QThread):
             frame = grab_long_shot(self._host, self._exposure_us, self._gain_db, self._port)
             self.finished_frame.emit(frame)
         except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class BadPixelMapLoader(QThread):
+    """Background worker to fetch a BPX3 bad-pixel map from the SoC server without blocking UI."""
+
+    loaded = Signal(object, object, object)  # (key, BadPixelMap | None, identity)
+    failed = Signal(object, str)             # (key, error_msg)
+
+    def __init__(
+        self, host: str, snap_port: int, identity: dict, bit_depth: int,
+        key: tuple[int, int], parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._host = host
+        self._snap_port = snap_port
+        self._identity = identity
+        self._bit_depth = bit_depth
+        self._key = key
+
+    def run(self) -> None:
+        try:
+            data = fetch_bad_pixel_map(self._host, self._snap_port, self._identity["serial"], self._bit_depth)
+            table = (
+                BadPixelMap.from_server(data, self._identity, self._bit_depth)
+                if data is not None else None
+            )
+            self.loaded.emit(self._key, table, self._identity)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.failed.emit(self._key, str(exc))
+
+
+class DarkCaptureWorker(QThread):
+    progress = Signal(int, int)
+    completed = Signal(object, object)  # (BadPixelMap, Path | None)
+    failed = Signal(str)
+
+    def __init__(
+        self, host: str, control_port: int, snap_port: int,
+        exposures: list[int], gains: list[float], count: int,
+        output: Path | None = None, archive: bool = True, parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.capture_args = (host, control_port, snap_port, exposures, gains, count)
+        self.output = output
+        self.archive = archive
+
+    def run(self) -> None:
+        try:
+            table, saved_path = capture_dark_series(
+                *self.capture_args, output=self.output, archive=self.archive,
+                progress=self.progress.emit, cancelled=self.isInterruptionRequested,
+            )
+            self.completed.emit(table, saved_path)
+        except (OSError, ValueError, RuntimeError) as exc:
             self.failed.emit(str(exc))
 
 

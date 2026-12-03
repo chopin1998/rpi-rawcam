@@ -7,6 +7,7 @@
 
 /* VEYE MIPI RAW camera register map (from veye_mvcam.h) */
 #define REG_MODEL_NAME      0x0004
+#define REG_SERIAL_NUMBER   0x000C
 #define REG_SYSTEM_REBOOT   0x001C
 #define REG_UPTIME_MS       0x0020
 #define REG_FORMAT_CAP      0x0028

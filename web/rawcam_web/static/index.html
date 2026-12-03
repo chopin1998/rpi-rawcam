@@ -209,6 +209,15 @@
     </div>
 
     <div class="card">
+      <h3>Bad-Pixel Correction (SoC)</h3>
+      <div class="row">
+        <button id="bpToggleBtn" style="flex:1">Pause</button>
+        <button id="bpReloadBtn">Reload</button>
+      </div>
+      <div id="bpMeta" class="meta">Loading map from SoC in background...</div>
+    </div>
+
+    <div class="card">
       <h3>Format &amp; ROI</h3>
       <div class="row">
         <select id="bitDepth" style="width:95px"></select>
@@ -439,12 +448,29 @@ function applyStatus(st, syncInputs) {
   }
 }
 
+function applyBadPixelState(bp) {
+  if (!bp) return;
+  $("bpToggleBtn").textContent = bp.enabled ? "Pause" : "Resume";
+  $("bpReloadBtn").disabled = !!bp.loading;
+  if (bp.loading) {
+    $("bpMeta").textContent = "Loading bad-pixel map from SoC in background...";
+  } else if (bp.error) {
+    $("bpMeta").textContent = `Map error: ${bp.error}`;
+  } else if (!bp.loaded) {
+    $("bpMeta").textContent = "No v4 bad-pixel map stored on SoC for this bit depth.";
+  } else {
+    const state = bp.enabled ? "Active" : "Paused";
+    $("bpMeta").textContent = `${state} · RAW${bp.bit_depth} · ${bp.count} hot pixels (SoC)`;
+  }
+}
+
 async function pollStatus(syncInputs = false) {
   try {
     const res = await fetch("/api/status");
     const data = await res.json();
     if (!data.ok) throw new Error(data.error);
     applyStatus(data.status, syncInputs);
+    applyBadPixelState(data.bad_pixels);
   } catch (e) {
     $("connPill").textContent = "Disconnected";
     $("connPill").className = "pill warn";
@@ -511,6 +537,7 @@ async function runCapture(payload) {
     $("dlBar").classList.remove("hidden");
 
     let info = `${data.width}×${data.height} ${data.pixel_format} · ${(data.exposure_us/1000).toFixed(2)} ms · ${data.gain_db} dB · min=${data.min} max=${data.max} mean=${data.mean} (${data.elapsed_s}s)`;
+    if (data.hot_pixels_corrected) info += ` · repaired ${data.hot_pixels_corrected} px`;
     if (data.restore_warning) info += ` ⚠ ${data.restore_warning}`;
     $("shotMeta").textContent = info;
   } catch (e) {
@@ -534,6 +561,24 @@ $("resumeBtn").addEventListener("click", () => {
   showingStill = false;
   $("resumeBtn").disabled = true;
   startLiveStream(currentMode || "h264");
+});
+
+$("bpToggleBtn").addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/bad-pixels/toggle", { method: "POST" });
+    const data = await res.json();
+    if (data.ok) applyBadPixelState(data);
+  } catch (_) {}
+});
+
+$("bpReloadBtn").addEventListener("click", async () => {
+  try {
+    $("bpReloadBtn").disabled = true;
+    $("bpMeta").textContent = "Reloading bad-pixel map from SoC in background...";
+    const res = await fetch("/api/bad-pixels/reload", { method: "POST" });
+    const data = await res.json();
+    if (data.ok) applyBadPixelState(data);
+  } catch (_) {}
 });
 
 pollStatus(true);

@@ -48,6 +48,9 @@ typedef struct {
     char     subdev_dev[64];
     char     i2c_dev[64];
 
+    uint32_t camera_serial;   /* Zero when the module has no usable serial */
+    uint32_t analog_gain_max_x10;
+    uint32_t analog_gain_step_x10;
     uint32_t sensor_width;
     uint32_t sensor_height;
     uint32_t min_roi_width;
@@ -85,6 +88,8 @@ typedef struct {
     uint64_t frame_seq;
     uint64_t dropped_frames;
     bool     streaming;
+    bool     preview_dpc_enabled;
+    uint32_t preview_dpc_pixels;
     CameraRecovery recovery;
     const char *recovery_error;
     uint64_t recovery_attempts;
@@ -99,6 +104,13 @@ typedef enum {
     CAM_BACKEND_UNICAM = 0,
     CAM_BACKEND_RKISP1 = 1,
 } CamBackend;
+
+typedef struct {
+    uint16_t x;
+    uint16_t y;
+    float    offset_dn;
+    float    rate_dn_per_s;
+} BadPixelEntry;
 
 typedef struct {
     CamBackend     backend;
@@ -146,6 +158,19 @@ typedef struct {
     atomic_uint_fast32_t cached_fps_x100;
     atomic_int           stream_mode_id; /* 0=lossless, 1=preview8, 2=h264, 3=mjpeg */
     atomic_bool          keyframe_req;
+
+    /* Real-time Y8 bad-pixel repair for preview8 / hardware H.264 / hardware MJPEG */
+    pthread_mutex_t      dpc_mu;
+    atomic_bool          preview_dpc_enabled;
+    uint16_t             dpc_bit_depth;
+    float                dpc_base_noise;
+    float                dpc_gain_slope;
+    BadPixelEntry       *dpc_entries;
+    uint32_t             dpc_count;
+    uint32_t            *dpc_bitset;
+    size_t               dpc_bitset_words;
+    uint32_t            *dpc_active_coords;
+    uint8_t             *dpc_repaired_vals;
 } Camera;
 
 bool camera_init(Camera *cam, char *err, size_t err_sz);
@@ -166,8 +191,19 @@ bool camera_wait_next_frame(Camera *cam, uint64_t last_seq, FrameBuffer *out, in
 bool camera_get_latest_raw_frame(Camera *cam, FrameBuffer *out);
 bool camera_capture_long_shot(Camera *cam, uint32_t exposure_us, double gain_db,
                               FrameBuffer *out, char *err, size_t err_sz);
+typedef struct {
+    uint32_t serial;
+    uint16_t bit_depth;
+} DarkShotIdentity;
+
+bool camera_capture_dark_shot(Camera *cam, uint32_t exposure_us, double gain_db,
+                             const DarkShotIdentity *identity, FrameBuffer *out,
+                             char *err, size_t err_sz);
 void camera_request_keyframe(Camera *cam);
 void camera_request_reset(Camera *cam);
 void camera_poll_recovery(Camera *cam);
+bool camera_set_preview_dpc_map(Camera *cam, uint16_t bit_depth, float base_noise,
+                                float gain_slope, const BadPixelEntry *entries, uint32_t count);
+void camera_set_preview_dpc_enabled(Camera *cam, bool enabled);
 
 #endif /* RAWCAM_CAMERA_H */

@@ -85,3 +85,22 @@ uv run rawcam-web --port 8080            # 跑在板上默认连 127.0.0.1
 ```bash
 curl -o shot.png "http://192.168.110.40:8080/api/raw?exposure_us=1500000&gain_db=3&format=png"
 ```
+
+## 暗场采集和坏点校正
+
+选用全幅 ROI 和所需位深（推荐 RAW12）。盖严镜头或传感器，保持遮光直到采集完成。暗场原始帧和 `BPX4` 两参数物理坏点表默认**直接保存在 SoC 端侧**（`server/dark/<十六进制序列号>/`），桌面端和 Web 端连接后在**后台自动加载**，前台可随时暂停/恢复校正或在后台重新读取。
+
+```bash
+# 直接在 SoC 端侧归档暗场并上传 v3 物理暗电流坏点表（无需本地目录）
+rawcam -H rockpi-4c.local dark --confirm-dark
+# 可选：额外保存本地副本，或从已有暗场目录离线重建并上传到 SoC
+rawcam -H rockpi-4c.local dark --confirm-dark -e 250ms,2.5s -g 0,12,24 -n 5 -o dark-custom
+rawcam -H rockpi-4c.local dark-rebuild viewer/dark_raw/dark_xxx --upload
+# 抓拍时直接拉取 SoC 端侧坏点表校正
+rawcam -H rockpi-4c.local snap --bad-pixels server -o corrected.tiff
+```
+
+- **检测与两参数物理建模（`BPX4`）**：每组曝光/增益先合成时间中值 Master Dark（滤除宇宙射线与瞬态尖峰并校验遮光有效性），经 3×3（8 邻域）空间中值扣背景并按每组实测底噪自适应检出；跨组用闭式非负加权最小二乘拟合每个缺陷像素的 `(offset_dn + rate_dn_per_s * t) * G`（同时覆盖光电二极管暗电流与读出管固定偏置两类缺陷）与传感器噪声模型 `base_noise + gain_slope * G`。任意曝光时间与模拟增益均按预测超额亮度 + 实测正向尖峰动态决定是否修复。
+- **修复与显示**：采用 8 邻域梯度自适应插值（平坦区平滑降噪、强边缘自动沿最小梯度方向保边、严格限制在邻域 `[min, max]` 内不产生过冲）。桌面端支持独立开启“只标记不消除”模式，坏点标记采用纯 OpenGL 绘制（放大时空心方框不遮挡像素中心，悬停按屏幕半径拾取显示 `orig → fitted DN · b + r/s`），滚轮缩放锚定光标像素并在底部状态栏实时显示 `XY` 与 `DN`。
+- **客户端 / Web 端**：桌面端通过 **Bad Pixels → Apply correction** 前台开关/暂停、**Reload from server (background)** 后台重载、**Mark hot pixels** 开关标记；Web 端通过侧栏 **Bad-Pixel Correction (SoC)** 卡片提供 Pause/Resume 开关和 Reload 后台重载按钮（接口 `/api/bad-pixels`、`/api/bad-pixels/toggle`、`/api/bad-pixels/reload`）。
+- **SoC 端侧部署**：在板上运行 `make -C server` 重新编译，再用 `./deploy.sh --service-only` 更新服务。服务端在 `server/dark/<序列号>/`（可通过 `RAWCAM_DARK_DIR` 覆盖）保存 `.rawc` 暗场归档及 `bad-pixels-raw10-v4.bpx` / `bad-pixels-raw12-v4.bpx`（`BPX4` 魔数 + 12 字节头 `<Iff` + `count` 条 `<HHff` 记录）。

@@ -3,6 +3,8 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -14,10 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 static atomic_bool g_stop = false;
+static const char *dark_dir;
 
 static void signal_handler(int sig) {
     (void)sig;
@@ -63,10 +67,12 @@ static bool json_get_double(const char *json, const char *key, double *out) {
 
 static bool json_get_u32(const char *json, const char *key, uint32_t *out) {
     double v = 0;
-    if (!json_get_double(json, key, &v) || v < 0) return false;
-    *out = (uint32_t)(v + 0.5);
+    if (!json_get_double(json, key, &v) || !isfinite(v) || v < 0 || v > UINT32_MAX) return false;
+    *out = (uint32_t)round(v);
     return true;
 }
+
+static void load_bpx4_file_into_camera(Camera *cam, uint32_t serial, uint16_t depth);
 
 static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
     const char *recovery = "ok";
@@ -100,6 +106,9 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
         "{\"ok\":true,\"status\":{"
         "\"platform\":\"%s\",\"sensor_type\":\"%s\","
         "\"camera_model\":\"%s\",\"video_dev\":\"%s\",\"subdev_dev\":\"%s\",\"i2c_dev\":\"%s\","
+        "\"camera_serial\":%u,\"analog_gain_max_x10\":%u,\"analog_gain_step_x10\":%u,\"dark_archive_available\":%s,"
+        "\"bad_pixel_map_storage\":%s,\"bad_pixel_map_version\":4,"
+        "\"preview_dpc\":%s,\"preview_dpc_pixels\":%u,"
         "\"sensor_width\":%u,\"sensor_height\":%u,\"min_roi_width\":%u,\"min_roi_height\":%u,"
         "\"available_bit_depths\":%s,"
         "\"bit_depth\":%u,\"roi_x\":%u,\"roi_y\":%u,\"width\":%u,\"height\":%u,\"stride\":%u,"
@@ -114,6 +123,10 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
         s->platform[0] ? s->platform : "unknown",
         s->sensor_type[0] ? s->sensor_type : "mono",
         s->camera_model, s->video_dev, s->subdev_dev, s->i2c_dev,
+        s->camera_serial, s->analog_gain_max_x10, s->analog_gain_step_x10,
+        dark_dir && s->camera_serial ? "true" : "false",
+        dark_dir && s->camera_serial ? "true" : "false",
+        s->preview_dpc_enabled ? "true" : "false", s->preview_dpc_pixels,
         s->sensor_width, s->sensor_height, s->min_roi_width, s->min_roi_height,
         bdepths,
         s->bit_depth, s->roi_x, s->roi_y, s->width, s->height, s->stride,
@@ -212,7 +225,15 @@ static void handle_command(Camera *cam, const char *line, char *resp, size_t res
         json_get_u32(line, "roi_y", &ry);
         json_get_u32(line, "width", &w);
         json_get_u32(line, "height", &h);
+        uint32_t prev_bd = st.bit_depth;
         ok = camera_set_format(cam, (uint16_t)bd, rx, ry, w, h, err, sizeof(err));
+        if (ok && bd != prev_bd && st.camera_serial) {
+            load_bpx4_file_into_camera(cam, st.camera_serial, (uint16_t)bd);
+        }
+    } else if (strcmp(cmd, "set_preview_dpc") == 0) {
+        uint32_t enabled = 1;
+        json_get_u32(line, "enabled", &enabled);
+        camera_set_preview_dpc_enabled(cam, enabled != 0);
     } else if (strcmp(cmd, "set_stream_mode") == 0) {
         char mode[16];
         if (!json_get_string(line, "mode", mode, sizeof(mode))) {
@@ -356,6 +377,237 @@ static bool recv_line(int fd, char *buf, size_t sz, int timeout_ms) {
     return false;
 }
 
+/* Store native header + payload, atomically publishing a complete .rawc file. */
+static bool archive_dark_frame(uint32_t serial, uint32_t exposure_us,
+                               double gain_db, const FrameBuffer *raw) {
+    char dir[PATH_MAX], tmp[PATH_MAX], path[PATH_MAX];
+    int n = snprintf(dir, sizeof(dir), "%s/%08x", dark_dir, serial);
+    if (n < 0 || (size_t)n >= sizeof(dir)) return false;
+    if (mkdir(dir, 0700) < 0 && errno != EEXIST) return false;
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) < 0) return false;
+    n = snprintf(tmp, sizeof(tmp), "%s/%lld.%09ld_%u-us_%03u-gain_%llu_XXXXXX",
+                 dir, (long long)now.tv_sec, now.tv_nsec, exposure_us,
+                 (unsigned)llround(gain_db * 10.0), (unsigned long long)raw->header.frame_seq);
+    if (n < 0 || (size_t)n + sizeof(".rawc") > sizeof(tmp)) return false;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return false;
+
+    FILE *f = fdopen(fd, "wb");
+    bool ok = false;
+    if (f) {
+        ok = fwrite(&raw->header, sizeof(raw->header), 1, f) == 1 &&
+             fwrite(raw->data.data, raw->data.size, 1, f) == 1 && fflush(f) == 0 && fsync(fd) == 0;
+        if (fclose(f) != 0) ok = false;
+    } else {
+        close(fd);
+    }
+    if (ok) {
+        memcpy(path, tmp, (size_t)n);
+        memcpy(path + n, ".rawc", sizeof(".rawc"));
+        ok = rename(tmp, path) == 0;
+    }
+    if (!ok) unlink(tmp);
+    return ok;
+}
+
+/* BPX4 stores a 2-parameter physical pixel-defect model:
+ *   delta_DN(t, G) = (offset_dn + rate_dn_per_s * t_sec) * G_linear
+ * 12-byte header: u32 count, f32 base_noise_dn, f32 gain_noise_slope (all LE),
+ * followed by `count` 12-byte records: u16 x, u16 y, f32 offset_dn, f32 rate_dn_per_s (LE),
+ * strictly sorted by y * sensor_width + x. */
+#define MAP_LIMIT (1024u * 1024u)
+#define MAP_MAGIC "BPX4"
+
+static uint32_t map_le_u32(const uint8_t *data) {
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+static float map_le_f32(const uint8_t *data) {
+    uint32_t bits = map_le_u32(data);
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static bool map_bpx4_valid(const uint8_t *data, size_t size, const CameraStatus *st) {
+    if (size < 12 || (size - 12) % 12 != 0) return false;
+    uint32_t count = map_le_u32(data);
+    float base_noise = map_le_f32(data + 4);
+    float gain_slope = map_le_f32(data + 8);
+    if (!isfinite(base_noise) || base_noise <= 0.0f ||
+        !isfinite(gain_slope) || gain_slope < 0.0f) {
+        return false;
+    }
+    if ((size - 12) / 12 != count) return false;
+    uint32_t previous = 0;
+    const uint8_t *rec = data + 12;
+    for (uint32_t i = 0; i < count; ++i, rec += 12) {
+        uint32_t x = (uint32_t)rec[0] | ((uint32_t)rec[1] << 8);
+        uint32_t y = (uint32_t)rec[2] | ((uint32_t)rec[3] << 8);
+        float offset_dn = map_le_f32(rec + 4);
+        float rate = map_le_f32(rec + 8);
+        if (x >= st->sensor_width || y >= st->sensor_height) return false;
+        if (!isfinite(offset_dn) || offset_dn < 0.0f ||
+            !isfinite(rate) || rate < 0.0f ||
+            (offset_dn <= 0.0f && rate <= 0.0f)) {
+            return false;
+        }
+        uint32_t pixel = y * st->sensor_width + x;
+        if (i && pixel <= previous) return false;
+        previous = pixel;
+    }
+    return true;
+}
+
+static bool apply_bpx4_to_camera(Camera *cam, uint16_t depth, const uint8_t *data, size_t size) {
+    uint32_t count = map_le_u32(data);
+    float base_noise = map_le_f32(data + 4);
+    float gain_slope = map_le_f32(data + 8);
+    BadPixelEntry *entries = NULL;
+    if (count > 0) {
+        entries = (BadPixelEntry *)malloc((size_t)count * sizeof(BadPixelEntry));
+        if (!entries) return false;
+        const uint8_t *rec = data + 12;
+        for (uint32_t i = 0; i < count; ++i, rec += 12) {
+            entries[i].x = (uint16_t)((uint32_t)rec[0] | ((uint32_t)rec[1] << 8));
+            entries[i].y = (uint16_t)((uint32_t)rec[2] | ((uint32_t)rec[3] << 8));
+            entries[i].offset_dn = map_le_f32(rec + 4);
+            entries[i].rate_dn_per_s = map_le_f32(rec + 8);
+        }
+    }
+    (void)size;
+    bool ok = camera_set_preview_dpc_map(cam, depth, base_noise, gain_slope, entries, count);
+    free(entries);
+    return ok;
+}
+
+static void load_bpx4_file_into_camera(Camera *cam, uint32_t serial, uint16_t depth) {
+    if (!dark_dir || !serial || (depth != 10 && depth != 12)) return;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%08x/bad-pixels-raw%u-v4.bpx", dark_dir, serial, depth);
+    if (n < 0 || (size_t)n >= sizeof(path)) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        camera_set_preview_dpc_map(cam, depth, 1.0f, 0.0f, NULL, 0);
+        return;
+    }
+    struct stat info;
+    char magic[4];
+    CameraStatus st;
+    camera_get_status(cam, &st);
+    if (fstat(fileno(f), &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_size >= 16 && info.st_size <= (off_t)MAP_LIMIT + 4 && (info.st_size - 16) % 12 == 0 &&
+        fread(magic, 1, 4, f) == 4 && memcmp(magic, MAP_MAGIC, 4) == 0) {
+        size_t size = (size_t)(info.st_size - 4);
+        uint8_t *data = (uint8_t *)malloc(size);
+        if (data && fread(data, 1, size, f) == size && map_bpx4_valid(data, size, &st)) {
+            apply_bpx4_to_camera(cam, depth, data, size);
+            printf("[dpc] Loaded %u hot pixels into hardware preview DPC (RAW%u)\n",
+                   map_le_u32(data), depth);
+        }
+        free(data);
+    }
+    fclose(f);
+}
+
+static bool write_bad_pixel_map(const char *path, const uint8_t *data, size_t size) {
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return false;
+
+    FILE *f = fdopen(fd, "wb");
+    bool ok = false;
+    if (f) {
+        ok = fwrite(MAP_MAGIC, 1, 4, f) == 4 && fwrite(data, 1, size, f) == size &&
+             fflush(f) == 0 && fsync(fd) == 0;
+        if (fclose(f) != 0) ok = false;
+    } else {
+        close(fd);
+    }
+    if (ok) ok = rename(tmp, path) == 0;
+    if (!ok) unlink(tmp);
+    return ok;
+}
+
+static const char *handle_bad_pixel_map(Camera *cam, int fd, const char *req, bool put) {
+    CameraStatus st;
+    camera_get_status(cam, &st);
+    uint32_t serial = 0, depth = 0, size = 0, version = 0;
+    if (!json_get_u32(req, "map_version", &version) || version != 4)
+        return "This service requires a v4 two-parameter bad-pixel map";
+    if (!dark_dir || !st.camera_serial ||
+        !json_get_u32(req, "camera_serial", &serial) || serial != st.camera_serial ||
+        !json_get_u32(req, "bit_depth", &depth) || (depth != 10 && depth != 12) ||
+        !(st.format_cap_mask & (depth == 10 ? 0x2u : 0x4u))) {
+        return "Map storage requires the current camera serial and a supported RAW bit depth";
+    }
+    char dir[PATH_MAX], path[PATH_MAX];
+    int n = snprintf(dir, sizeof(dir), "%s/%08x", dark_dir, serial);
+    if (n < 0 || (size_t)n >= sizeof(dir)) return "Camera map directory path is too long";
+    n = snprintf(path, sizeof(path), "%s/bad-pixels-raw%u-v4.bpx", dir, depth);
+    if (n < 0 || (size_t)n >= sizeof(path)) return "Camera map file path is too long";
+
+    if (put) {
+        if (!json_get_u32(req, "size", &size) || size < 12 || size > MAP_LIMIT || (size - 12) % 12 != 0)
+            return "Invalid map size";
+        uint8_t *data = malloc(size);
+        if (!data) return "Cannot allocate memory for camera map";
+        struct timeval timeout = {5, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        if (!send_all(fd, "RDY1", 4)) {
+            free(data);
+            return NULL;
+        }
+        ssize_t got = recv(fd, data, size, MSG_WAITALL);
+        const char *error = NULL;
+        if (got != (ssize_t)size || !map_bpx4_valid(data, size, &st)) {
+            error = "Incomplete or invalid bad-pixel model";
+        } else if ((mkdir(dir, 0700) < 0 && errno != EEXIST) || !write_bad_pixel_map(path, data, size)) {
+            error = "Cannot store bad-pixel map on server";
+        } else {
+            CameraStatus cur;
+            camera_get_status(cam, &cur);
+            if (cur.bit_depth == depth) {
+                apply_bpx4_to_camera(cam, (uint16_t)depth, data, size);
+            }
+            send_all(fd, "OKAY", 4);
+        }
+        free(data);
+        return error;
+    }
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (errno != ENOENT) return "Cannot open bad-pixel map on server";
+        send_all(fd, "NONE", 4);
+        return NULL;
+    }
+    struct stat info;
+    char magic[4];
+    if (fstat(fileno(f), &info) < 0 || !S_ISREG(info.st_mode) ||
+        info.st_size < 16 || info.st_size > (off_t)MAP_LIMIT + 4 || (info.st_size - 16) % 12 != 0 ||
+        fread(magic, 1, 4, f) != 4 || memcmp(magic, MAP_MAGIC, 4) != 0) {
+        fclose(f);
+        return "Invalid bad-pixel map on server";
+    }
+    size = (uint32_t)(info.st_size - 4);
+    uint8_t *data = malloc(size);
+    bool ok = data && fread(data, 1, size, f) == size && map_bpx4_valid(data, size, &st);
+    fclose(f);
+    if (ok) {
+        uint32_t network_size = htonl(size);
+        if (send_all(fd, MAP_MAGIC, 4) && send_all(fd, &network_size, sizeof(network_size))) {
+            send_all(fd, data, size);
+        }
+    }
+    free(data);
+    return ok ? NULL : "Cannot read valid bad-pixel coordinates on server";
+}
+
 static void *snap_client_thread(void *arg) {
     ClientArg *ca = (ClientArg *)arg;
     int cfd = ca->cfd;
@@ -381,6 +633,19 @@ static void *snap_client_thread(void *arg) {
         return NULL;
     }
 
+    if (strcmp(cmd, "get_bad_pixel_map") == 0 || strcmp(cmd, "put_bad_pixel_map") == 0) {
+        struct timeval timeout = {5, 0};
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        const char *error = handle_bad_pixel_map(cam, cfd, req_line, strcmp(cmd, "put_bad_pixel_map") == 0);
+        if (error) {
+            send_all(cfd, "ERR ", 4);
+            send_all(cfd, error, strlen(error));
+            send_all(cfd, "\n", 1);
+        }
+        close(cfd);
+        return NULL;
+    }
+
     FrameBuffer raw;
     framebuf_init(&raw);
     bool ok = false;
@@ -399,6 +664,30 @@ static void *snap_client_thread(void *arg) {
         if (err[0]) {
             fprintf(stderr, "[snap] long shot: %s\n", err);
             if (ok) raw.header.flags |= FLAG_RESTORE_WARNING;
+        }
+    } else if (strcmp(cmd, "dark_shot") == 0) {
+        uint32_t confirmed = 0, depth = 0, serial = 0, exposure = 0, archive = 0;
+        double gain = 0.0;
+        if (!json_get_u32(req_line, "dark_confirmed", &confirmed) || confirmed != 1 ||
+            !json_get_u32(req_line, "bit_depth", &depth) || (depth != 10 && depth != 12) ||
+            !json_get_u32(req_line, "camera_serial", &serial) ||
+            !json_get_u32(req_line, "exposure_us", &exposure) ||
+            !json_get_double(req_line, "gain_db", &gain)) {
+            snprintf(err, sizeof(err), "Dark shot needs darkness confirmation, camera identity, exposure and gain");
+        } else {
+            json_get_u32(req_line, "archive", &archive);
+            if (archive && (!dark_dir || !serial)) {
+                snprintf(err, sizeof(err), "Dark archive requires a camera serial and a configured state directory");
+            } else {
+                const DarkShotIdentity identity = { serial, (uint16_t)depth };
+                ok = camera_capture_dark_shot(cam, exposure, gain, &identity, &raw, err, sizeof(err));
+                if (ok && archive && !archive_dark_frame(serial, exposure, gain, &raw)) {
+                    size_t used = strlen(err);
+                    snprintf(err + used, sizeof(err) - used, "%sDark frame could not be archived on server",
+                             used ? "; " : "");
+                }
+                if (ok && err[0]) raw.header.flags |= FLAG_RESTORE_WARNING;
+            }
         }
     } else if (strcmp(cmd, "snap") == 0) {
         ok = camera_get_latest_raw_frame(cam, &raw);
@@ -474,6 +763,29 @@ static void *accept_loop(void *arg) {
     return NULL;
 }
 
+static const char *prepare_dark_dir(void) {
+    static char path[PATH_MAX];
+    const char *override = getenv("RAWCAM_DARK_DIR");
+    if (override && *override) {
+        int n = snprintf(path, sizeof(path), "%s", override);
+        if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
+    } else {
+        ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+        if (length < 0 || (size_t)length >= sizeof(path) - 1) return NULL;
+        path[length] = '\0';
+        char *filename = strrchr(path, '/');
+        if (!filename) return NULL;
+        *filename = '\0';
+        char *bin_dir = strrchr(path, '/');
+        if (!bin_dir || (size_t)(bin_dir - path) + sizeof("/dark") > sizeof(path)) return NULL;
+        strcpy(bin_dir, "/dark");
+    }
+
+    if (mkdir(path, 0700) < 0 && errno != EEXIST) return NULL;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK | X_OK) == 0 ? path : NULL;
+}
+
 int main(int argc, char **argv) {
     uint16_t ctrl_port = 5600;
     uint16_t stream_port = 5601;
@@ -492,6 +804,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    dark_dir = prepare_dark_dir();
+    if (dark_dir) printf("[dark] Archive directory: %s\n", dark_dir);
+    else fprintf(stderr, "[dark] Could not prepare archive directory\n");
+
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
@@ -502,6 +818,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[error] Camera init failed: %s\n", err);
         return 1;
     }
+    CameraStatus st0;
+    camera_get_status(&cam, &st0);
+    if (st0.camera_serial) {
+        load_bpx4_file_into_camera(&cam, st0.camera_serial, st0.bit_depth);
+    }
+
     if (!camera_start_capture(&cam, err, sizeof(err))) {
         fprintf(stderr, "[error] Camera start_capture failed: %s\n", err);
         camera_shutdown(&cam);

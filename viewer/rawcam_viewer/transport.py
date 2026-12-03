@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import struct
 import threading
 from typing import Any
 
@@ -51,11 +52,28 @@ def grab_long_shot(
     request = {"cmd": "long_shot", "exposure_us": int(exposure_us)}
     if gain_db is not None:
         request["gain_db"] = float(gain_db)
+    return _grab_single_shot(host, port, request, timeout)
+
+
+def grab_dark_shot(
+    host: str, port: int, exposure_us: int, gain_db: float, serial: int, bit_depth: int,
+    *, archive: bool, timeout: float,
+) -> FramePacket:
+    request = {
+        "cmd": "dark_shot", "dark_confirmed": 1, "exposure_us": exposure_us, "gain_db": gain_db,
+        "camera_serial": serial, "bit_depth": bit_depth, "archive": int(archive),
+    }
+    return _grab_single_shot(host, port, request, timeout)
+
+
+def _grab_single_shot(host: str, port: int, request: dict, timeout: float) -> FramePacket:
     req = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        # Allow up to 2 full integration periods (in case frame 0 is a flush frame) + margin
-        sock.settimeout(2.0 * (exposure_us / 1_000_000.0) + max(timeout, 6.0))
+        exposure = request["exposure_us"] / 1_000_000.0
+        # Dark shots always flush frame zero. Allow for both capture polls and restoration.
+        margin = 12.0 if request["cmd"] == "dark_shot" else 6.0
+        sock.settimeout(2.0 * exposure + max(timeout, margin))
         sock.sendall(req)
         prefix = _recv_exact(sock, 4)
         if prefix == b"ERR ":
@@ -80,6 +98,47 @@ def _read_shot_message(sock: socket.socket) -> str:
     if not line.endswith(b"\n") or not line.strip():
         raise ValueError("Incomplete single-shot status message")
     return line.decode("utf-8", errors="replace").strip()
+
+
+_MAP_LIMIT = 1024 * 1024
+
+
+def _request_map(
+    host: str, port: int, serial: int, bit_depth: int, timeout: float, pixels: bytes | None,
+) -> bytes | None:
+    request = {"cmd": "get_bad_pixel_map", "camera_serial": serial, "bit_depth": bit_depth, "map_version": 4}
+    if pixels is not None:
+        if not 12 <= len(pixels) <= _MAP_LIMIT or (len(pixels) - 12) % 12:
+            raise ValueError("Invalid size for camera bad-pixel map")
+        request.update(cmd="put_bad_pixel_map", size=len(pixels))
+    encoded = (json.dumps(request, separators=(",", ":")) + "\n").encode()
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.sendall(encoded)
+        prefix = _recv_exact(sock, 4)
+        if prefix == b"RDY1" and pixels is not None:
+            if pixels:
+                sock.sendall(pixels)
+            prefix = _recv_exact(sock, 4)
+        if prefix == b"ERR ":
+            raise RuntimeError(_read_shot_message(sock))
+        if prefix == b"OKAY" and pixels is not None:
+            return None
+        if prefix == b"NONE" and pixels is None:
+            return None
+        if prefix != b"BPX4" or pixels is not None:
+            raise ValueError("Unrecognized reply for the bad-pixel map")
+        size, = struct.unpack("!I", _recv_exact(sock, 4))
+        if not 12 <= size <= _MAP_LIMIT or (size - 12) % 12:
+            raise ValueError("Invalid size for camera bad-pixel map")
+        return _recv_exact(sock, size)
+
+
+def fetch_bad_pixel_map(host: str, port: int, serial: int, bit_depth: int, timeout: float = 2.0) -> bytes | None:
+    return _request_map(host, port, serial, bit_depth, timeout, None)
+
+
+def store_bad_pixel_map(host: str, port: int, serial: int, bit_depth: int, pixels: bytes, timeout: float = 5.0) -> None:
+    _request_map(host, port, serial, bit_depth, timeout, pixels)
 
 
 class ControlClient:
