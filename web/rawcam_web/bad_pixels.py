@@ -26,6 +26,11 @@ _PAIR_RIGHT = np.array([1, 3, 5, 7], dtype=np.int64)
 _PAIR_DIST_W = np.array([1.0, 1.0, 0.5, 0.5], dtype=np.float64)
 _NEIGHBOR_DIST_W = np.array([1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5], dtype=np.float64)
 
+_RING2_OFFSETS = np.array(
+    [(dy, dx) for dy in range(-2, 3) for dx in range(-2, 3) if max(abs(dy), abs(dx)) == 2],
+    dtype=np.int64,
+)
+
 
 def fetch_bpx4_from_server(
     host: str, snap_port: int, serial: int, bit_depth: int, timeout: float = 3.0,
@@ -148,8 +153,6 @@ class WebBadPixelMap:
         nx = nx.clip(0, hdr.width - 1)
         valid8 = inside & ~bad[ny, nx]
         has_any = valid8.any(axis=1)
-        if not has_any.any():
-            return frame, 0
         pair_valid = valid8[:, _PAIR_LEFT] & valid8[:, _PAIR_RIGHT]
 
         native = np.frombuffer(frame.payload, dtype=np.uint8)
@@ -178,9 +181,25 @@ class WebBadPixelMap:
         high = np.where(valid8[has_any], samples[has_any], 0.0).max(axis=1)
         fitted[has_any] = np.clip(fitted[has_any], low, high)
 
+        # A cluster can hide all immediate neighbors while leaving the second ring usable.
+        ring_idx = np.flatnonzero(~has_any)
+        if len(ring_idx):
+            ry = y[ring_idx, None] + _RING2_OFFSETS[:, 0]
+            rx = x[ring_idx, None] + _RING2_OFFSETS[:, 1]
+            inside = (0 <= ry) & (ry < hdr.height) & (0 <= rx) & (rx < hdr.width)
+            ry = ry.clip(0, hdr.height - 1)
+            rx = rx.clip(0, hdr.width - 1)
+            valid = inside & ~bad[ry, rx]
+            counts = valid.sum(axis=1)
+            usable = counts > 0
+            if usable.any():
+                ring_samples = _read_pixels(native, hdr, ry[usable], rx[usable])
+                fitted[ring_idx[usable]] = np.where(valid[usable], ring_samples, 0).sum(axis=1) / counts[usable]
+                has_any[ring_idx[usable]] = True
+
         fitted_u16 = np.rint(np.clip(fitted, 0.0, float(hdr.max_value))).astype(np.uint16)
         original = _read_pixels(native, hdr, y, x)
-        min_delta = max(float(6 << (self.bit_depth - 10)), 4.0 * noise)
+        min_delta = max(float(4 << (self.bit_depth - 10)), 1.5 * noise)
         apply_mask = has_any & ((original.astype(np.float64) - fitted_u16.astype(np.float64)) >= min_delta)
         if not apply_mask.any():
             return frame, 0

@@ -754,8 +754,9 @@ class BadPixelMap:
         original = _read_pixels(native, hdr, y, x)
 
         # Hot pixels only add positive dark current; skip sites without valid neighbors or where
-        # the actual frame shows no meaningful positive spike.
-        min_delta = max(float(6 << (self.bit_depth - 10)), 4.0 * noise)
+        # the actual frame is already at/below neighbors (e.g. saturated highlights). Using a gentle
+        # 1.5*noise floor avoids frame-to-frame marker/repair flickering at high gain.
+        min_delta = max(float(4 << (self.bit_depth - 10)), 1.5 * noise)
         apply_mask = has_valid_nb & ((original.astype(np.float64) - fitted_u16.astype(np.float64)) >= min_delta)
         if not apply_mask.any():
             return frame, None

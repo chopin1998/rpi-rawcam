@@ -254,7 +254,7 @@ static void apply_preview_dpc_y8(Camera *cam, uint8_t *dst, uint32_t dst_stride,
     float thresh_dn = fmaxf((float)(12 << (bd - 10)), 7.5f * noise);
     float scale_y8 = 1.0f / (float)(1u << (bd - 8));
     float eps_y8 = fmaxf(1.0f, noise * scale_y8);
-    int min_delta_y8 = (int)lrintf(fmaxf(2.0f, fmaxf((float)(6 << (bd - 10)), 4.0f * noise) * scale_y8));
+    int min_delta_y8 = (int)lrintf(fmaxf(1.0f, fmaxf((float)(4 << (bd - 10)), 1.5f * noise) * scale_y8));
 
     uint32_t active_n = 0;
     uint32_t *bitset = cam->dpc_bitset;
@@ -313,7 +313,23 @@ static void apply_preview_dpc_y8(Camera *cam, uint8_t *dst, uint32_t dst_stride,
         }
 
         if (!any_nb) {
+            unsigned sum = 0, valid = 0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (abs(dy) != 2 && abs(dx) != 2) continue;
+                    int nx = lx + dx, ny = ly + dy;
+                    if (nx < 0 || nx >= (int)w || ny < 0 || ny >= (int)h) continue;
+                    size_t bidx = (size_t)ny * w + (size_t)nx;
+                    if (bitset[bidx >> 5] & (1u << (bidx & 31u))) continue;
+                    sum += dst[(size_t)ny * dst_stride + (size_t)nx];
+                    ++valid;
+                }
+            }
             rep_vals[k] = orig;
+            if (valid) {
+                uint8_t fit = (uint8_t)lrintf((float)sum / valid);
+                if ((int)orig - (int)fit >= min_delta_y8) rep_vals[k] = fit;
+            }
             continue;
         }
 
