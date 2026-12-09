@@ -57,6 +57,9 @@ from .client import (
 from .gl_canvas import RawGLCanvas
 from .protocol import FramePacket, PixelFormat, save_frame, unpack_to_u16
 
+# Places 125 ms near the center of the 0.01–500 ms exposure slider.
+EXPOSURE_LOG_SCALE_MS = 62.5
+
 DARK_STYLESHEET = """
 QMainWindow, QWidget {
     background-color: #16181d;
@@ -79,6 +82,15 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     border-radius: 4px;
     padding: 3px 6px;
     color: #f0f3f8;
+}
+QAbstractSpinBox[externalUnit="true"] {
+    padding-right: 2px;
+}
+QAbstractSpinBox[externalUnit="true"]::up-button {
+    subcontrol-position: top left;
+}
+QAbstractSpinBox[externalUnit="true"]::down-button {
+    subcontrol-position: bottom left;
 }
 QPushButton {
     background-color: #283040;
@@ -645,6 +657,7 @@ class MainWindow(QMainWindow):
         pv.setAlignment(Qt.AlignmentFlag.AlignTop)
         pv.setContentsMargins(2, 0, 6, 2)
         pv.setSpacing(5)
+        gap_after_unit = 24
 
         # 0. Spot Auto (One-Shot) Group
         spot_grp = QWidget()
@@ -673,7 +686,7 @@ class MainWindow(QMainWindow):
         spot_row.addWidget(self.spot_target_combo, stretch=1)
         spot_row.addWidget(self.spot_pct_spin)
         spot_row.addWidget(QLabel("%"))
-        spot_row.addSpacing(4)
+        spot_row.addSpacing(gap_after_unit)
         spot_row.addWidget(QLabel("R (px)"))
         spot_row.addWidget(self.spot_rad_spin)
         spot_form.addRow(spot_row)
@@ -694,26 +707,26 @@ class MainWindow(QMainWindow):
         exp_row = QHBoxLayout()
         exp_row.setSpacing(4)
         self.exp_ms_spin = QDoubleSpinBox()
-        self.exp_ms_spin.setRange(0.05, 500.0)
-        self.exp_ms_spin.setDecimals(2)
-        self.exp_ms_spin.setSingleStep(1.0)
+        self.exp_ms_spin.setDecimals(3)
+        self.exp_ms_spin.setRange(0.01, 500.0)
+        self.exp_ms_spin.setSingleStep(0.01)
         self.exp_ms_spin.setValue(10.0)
         self.exp_ms_spin.valueChanged.connect(self._on_exp_spin_changed)
         self.actual_exp_lbl = QLabel("HW: —")
         self.actual_exp_lbl.setStyleSheet("color: #bdc6d6;")
         exp_row.addWidget(self.exp_ms_spin)
         exp_row.addWidget(QLabel("ms"))
-        exp_row.addSpacing(4)
+        exp_row.addSpacing(gap_after_unit)
         exp_row.addWidget(self.actual_exp_lbl, stretch=1)
         exp_form.addRow(exp_row)
 
-        # Log-scaled slider: 0..1000 maps to 0.05 ms .. 500 ms
         self.exp_slider = QSlider(Qt.Orientation.Horizontal)
         self.exp_slider.setRange(0, 1000)
         self.exp_slider.setValue(self._ms_to_slider(10.0))
         self.exp_slider.valueChanged.connect(self._on_exp_slider_changed)
         self.exp_slider.setObjectName("expSlider")
         self.exp_slider.setAccessibleName("Exposure (ms)")
+        self.exp_slider.setToolTip("Logarithmic scale. Enter an exact exposure in the field above.")
         exp_form.addRow("Exposure (ms)", self.exp_slider)
 
         # 1b. Long Exposure Single Shot Group (> 500 ms, lossless 12-bit still)
@@ -737,7 +750,7 @@ class MainWindow(QMainWindow):
         self.long_gain_spin.setValue(0.0)
         long_row.addWidget(self.long_exp_spin)
         long_row.addWidget(QLabel("ms"))
-        long_row.addSpacing(6)
+        long_row.addSpacing(gap_after_unit)
         long_row.addWidget(self.long_gain_spin)
         long_row.addWidget(QLabel("dB"))
         long_row.addStretch()
@@ -780,7 +793,7 @@ class MainWindow(QMainWindow):
         self.eff_fps_lbl.setStyleSheet("color: #bdc6d6;")
         fps_row.addWidget(self.fps_spin)
         fps_row.addWidget(QLabel("fps"))
-        fps_row.addSpacing(4)
+        fps_row.addSpacing(gap_after_unit)
         fps_row.addWidget(self.eff_fps_lbl, stretch=1)
         fps_form.addRow(fps_row)
 
@@ -817,7 +830,7 @@ class MainWindow(QMainWindow):
         self.actual_gain_lbl.setStyleSheet("color: #bdc6d6;")
         gain_row.addWidget(self.gain_spin)
         gain_row.addWidget(QLabel("dB"))
-        gain_row.addSpacing(4)
+        gain_row.addSpacing(gap_after_unit)
         gain_row.addWidget(self.actual_gain_lbl, stretch=1)
         gain_form.addRow(gain_row)
 
@@ -828,6 +841,10 @@ class MainWindow(QMainWindow):
         self.gain_slider.setAccessibleName("Gain (dB)")
         gain_form.addRow("Gain (dB)", self.gain_slider)
 
+        for spin in (self.spot_pct_spin, self.exp_ms_spin, self.long_exp_spin,
+                     self.long_gain_spin, self.fps_spin, self.gain_spin):
+            spin.setProperty("externalUnit", True)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight)
 
         # 4. Format & ROI Group
         fmt_grp = QWidget()
@@ -1424,15 +1441,22 @@ class MainWindow(QMainWindow):
         if self._close_after_dark:
             self.close()
 
-    # --- Log slider mapping for exposure (0.05 ms .. 500 ms) ---
-    @staticmethod
-    def _ms_to_slider(ms: float) -> int:
-        ms = max(0.05, min(500.0, ms))
-        return int(round(1000.0 * np.log(ms / 0.05) / np.log(500.0 / 0.05)))
+    def _ms_to_slider(self, ms: float) -> int:
+        minimum = self.exp_ms_spin.minimum()
+        span = self.exp_ms_spin.maximum() - minimum
+        if span == 0:
+            return 0
+        offset = max(0.0, min(span, ms - minimum))
+        log_span = math.log1p(span / EXPOSURE_LOG_SCALE_MS)
+        fraction = math.log1p(offset / EXPOSURE_LOG_SCALE_MS) / log_span
+        return round(self.exp_slider.maximum() * fraction)
 
-    @staticmethod
-    def _slider_to_ms(val: int) -> float:
-        return float(0.05 * ((500.0 / 0.05) ** (val / 1000.0)))
+    def _slider_to_ms(self, val: int) -> float:
+        minimum = self.exp_ms_spin.minimum()
+        span = self.exp_ms_spin.maximum() - minimum
+        fraction = val / self.exp_slider.maximum()
+        log_span = math.log1p(span / EXPOSURE_LOG_SCALE_MS)
+        return minimum + EXPOSURE_LOG_SCALE_MS * math.expm1(fraction * log_span)
 
     def _on_exp_spin_changed(self, ms: float) -> None:
         if self._updating_ui:
@@ -1447,7 +1471,7 @@ class MainWindow(QMainWindow):
             return
         ms = self._slider_to_ms(val)
         self._updating_ui = True
-        self.exp_ms_spin.setValue(round(ms, 2))
+        self.exp_ms_spin.setValue(ms)
         self._updating_ui = False
         self._exp_timer.start()
 
@@ -1869,7 +1893,7 @@ class MainWindow(QMainWindow):
     def _set_exp_ui_and_send(self, exp_us: int) -> None:
         exp_ms = exp_us / 1000.0
         self._updating_ui = True
-        self.exp_ms_spin.setValue(round(exp_ms, 2))
+        self.exp_ms_spin.setValue(exp_ms)
         self.exp_slider.setValue(self._ms_to_slider(exp_ms))
         self._updating_ui = False
         if self._ctrl_worker is not None:
@@ -1928,7 +1952,7 @@ class MainWindow(QMainWindow):
         if not bds:
             bds = (12, 10)
 
-        min_exp_us = max(10, int(st.get("min_exposure_us", 50)))
+        min_exp_us = max(10, int(st.get("min_exposure_us", 10)))
         max_exp_us = max(500000, int(st.get("max_exposure_us", 10000000)))
         max_gain_db = max(1.0, float(st.get("max_gain_db", 48.0)))
 
@@ -1942,6 +1966,7 @@ class MainWindow(QMainWindow):
         min_exp_ms = max(0.01, min_exp_us / 1000.0)
         max_exp_ms = max(500.0, float(int(max_exp_us // 1000)))
         self.exp_ms_spin.setRange(min_exp_ms, min(500.0, max_exp_ms))
+        self.exp_slider.setValue(self._ms_to_slider(self.exp_ms_spin.value()))
         self.long_exp_spin.setRange(500.0, max_exp_ms)
         self.gain_spin.setRange(0.0, max_gain_db)
         self.long_gain_spin.setRange(0.0, max_gain_db)
@@ -2028,7 +2053,7 @@ class MainWindow(QMainWindow):
             self.status_lbl.setText(f"Select RAW{self._bad_pixels.bit_depth} to use this bad-pixel map.")
         self._show_recovery_status(st)
         act_exp_us = st.get("actual_exposure_us", 0)
-        self.actual_exp_lbl.setText(f"HW: {act_exp_us / 1000.0:.2f} ms")
+        self.actual_exp_lbl.setText(f"HW: {act_exp_us / 1000.0:.3f} ms")
         self.actual_gain_lbl.setText(f"HW: {st.get('actual_gain_db', 0.0):.1f} dB")
 
         eff_fps = st.get("effective_fps", 0.0)
