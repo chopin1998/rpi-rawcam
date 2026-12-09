@@ -13,8 +13,8 @@ from typing import Any
 from urllib.parse import quote
 
 import numpy as np
-from PySide6.QtCore import QPoint, QSettings, QSignalBlocker, QSize, Qt, QTimer, Slot
-from PySide6.QtGui import QCursor, QKeySequence, QShortcut, QSurfaceFormat
+from PySide6.QtCore import QEvent, QPoint, QSettings, QSignalBlocker, QSize, Qt, QTimer, Slot
+from PySide6.QtGui import QCursor, QIcon, QKeySequence, QShortcut, QSurfaceFormat
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -157,7 +157,6 @@ class ResizeHandle(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self.origin = event.globalPosition()
             self.start = self.window().geometry()
-            self.window()._restore_geometry = None
             event.accept()
 
     def mouseMoveEvent(self, event):
@@ -197,13 +196,11 @@ class ShortcutResize(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def begin(self) -> None:
-        if self.isVisible() or not self.viewer.isActiveWindow():
+        if self.isVisible() or not self.viewer.isActiveWindow() or self.viewer.isMaximized():
             return
         self.start_width = self.viewer.width()
-        self.previous_restore_geometry = self.viewer._restore_geometry
         corner = self.viewer.corner_handle
         self.origin = corner.mapToGlobal(corner.rect().center())
-        self.viewer._restore_geometry = None
         self.setGeometry(self.viewer.screen().geometry())
         self.show()
         self.setFocus()
@@ -223,7 +220,6 @@ class ShortcutResize(QWidget):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.viewer._size_to_layout(self.start_width)
-            self.viewer._restore_geometry = self.previous_restore_geometry
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
             self.hide()
         event.accept()
@@ -330,7 +326,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("RAWCam Viewer (GPU Accelerated)")
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self.frame_ratio = 1944 / 1096
-        self._restore_geometry = None
+        self._windowed_width: int | None = None
+        self._unconstrained_max_size = self.maximumSize()
+        self._maximize_button: QToolButton | None = None
         self.resize_handles = []
         self.resize(1420, 860)
 
@@ -528,6 +526,8 @@ class MainWindow(QMainWindow):
             button.setToolTip(label)
             button.clicked.connect(action)
             title_bar.addWidget(button)
+            if icon == QStyle.StandardPixmap.SP_TitleBarMaxButton:
+                self._maximize_button = button
         root.addLayout(title_bar)
 
         # --- Top connection bar ---
@@ -573,6 +573,7 @@ class MainWindow(QMainWindow):
         root.addLayout(top_bar)
 
         view_bar = QHBoxLayout()
+        view_bar.setSpacing(6)
         view_bar.addWidget(QLabel("Stream Mode:"))
         self.stream_mode_combo = QComboBox()
         self._available_stream_modes: list[str] = []
@@ -658,6 +659,7 @@ class MainWindow(QMainWindow):
         spot_form.addRow(self.spot_pick_btn)
 
         spot_row = QHBoxLayout()
+        spot_row.setSpacing(4)
         self.spot_target_combo = QComboBox()
         self.spot_target_combo.addItem("Exposure", "exposure")
         self.spot_target_combo.addItem("Gain", "gain")
@@ -665,14 +667,14 @@ class MainWindow(QMainWindow):
         self.spot_pct_spin = QSpinBox()
         self.spot_pct_spin.setRange(5, 95)
         self.spot_pct_spin.setValue(50)
-        self.spot_pct_spin.setSuffix("%")
         self.spot_rad_spin = QSpinBox()
         self.spot_rad_spin.setRange(4, 128)
         self.spot_rad_spin.setValue(32)
-        self.spot_rad_spin.setSuffix("px")
         spot_row.addWidget(self.spot_target_combo, stretch=1)
         spot_row.addWidget(self.spot_pct_spin)
-        spot_row.addWidget(QLabel("R:"))
+        spot_row.addWidget(QLabel("%"))
+        spot_row.addSpacing(4)
+        spot_row.addWidget(QLabel("R (px)"))
         spot_row.addWidget(self.spot_rad_spin)
         spot_form.addRow(spot_row)
 
@@ -685,20 +687,23 @@ class MainWindow(QMainWindow):
         exp_grp = QWidget()
         exp_grp.setWindowTitle("Live Exposure (≤ 500 ms)")
         exp_form = QFormLayout(exp_grp)
+        exp_form.setHorizontalSpacing(6)
         exp_form.setVerticalSpacing(4)
         exp_form.setContentsMargins(6, 4, 6, 4)
 
         exp_row = QHBoxLayout()
+        exp_row.setSpacing(4)
         self.exp_ms_spin = QDoubleSpinBox()
         self.exp_ms_spin.setRange(0.05, 500.0)
         self.exp_ms_spin.setDecimals(2)
         self.exp_ms_spin.setSingleStep(1.0)
-        self.exp_ms_spin.setSuffix(" ms")
         self.exp_ms_spin.setValue(10.0)
         self.exp_ms_spin.valueChanged.connect(self._on_exp_spin_changed)
         self.actual_exp_lbl = QLabel("HW: —")
         self.actual_exp_lbl.setStyleSheet("color: #bdc6d6;")
         exp_row.addWidget(self.exp_ms_spin)
+        exp_row.addWidget(QLabel("ms"))
+        exp_row.addSpacing(4)
         exp_row.addWidget(self.actual_exp_lbl, stretch=1)
         exp_form.addRow(exp_row)
 
@@ -719,23 +724,27 @@ class MainWindow(QMainWindow):
         long_form.setContentsMargins(6, 4, 6, 4)
 
         long_row = QHBoxLayout()
+        long_row.setSpacing(4)
         self.long_exp_spin = QDoubleSpinBox()
         self.long_exp_spin.setRange(500.0, 10000.0)
         self.long_exp_spin.setDecimals(0)
         self.long_exp_spin.setSingleStep(100.0)
-        self.long_exp_spin.setSuffix(" ms")
         self.long_exp_spin.setValue(1000.0)
         self.long_gain_spin = QDoubleSpinBox()
         self.long_gain_spin.setRange(0.0, 48.0)
         self.long_gain_spin.setDecimals(1)
         self.long_gain_spin.setSingleStep(1.0)
-        self.long_gain_spin.setSuffix(" dB")
         self.long_gain_spin.setValue(0.0)
         long_row.addWidget(self.long_exp_spin)
+        long_row.addWidget(QLabel("ms"))
+        long_row.addSpacing(6)
         long_row.addWidget(self.long_gain_spin)
+        long_row.addWidget(QLabel("dB"))
+        long_row.addStretch()
         long_form.addRow(long_row)
 
         long_btns = QHBoxLayout()
+        long_btns.setSpacing(6)
         self.long_shot_btn = QPushButton("Single Shot (12-bit)")
         self.long_shot_btn.setObjectName("primaryBtn")
         self.long_shot_btn.clicked.connect(self._trigger_long_shot)
@@ -755,20 +764,23 @@ class MainWindow(QMainWindow):
         fps_grp = QWidget()
         fps_grp.setWindowTitle("Frame Rate (Adaptive)")
         fps_form = QFormLayout(fps_grp)
+        fps_form.setHorizontalSpacing(6)
         fps_form.setVerticalSpacing(4)
         fps_form.setContentsMargins(6, 4, 6, 4)
 
         fps_row = QHBoxLayout()
+        fps_row.setSpacing(4)
         self.fps_spin = QDoubleSpinBox()
         self.fps_spin.setRange(0.5, 120.0)
         self.fps_spin.setDecimals(1)
         self.fps_spin.setSingleStep(1.0)
-        self.fps_spin.setSuffix(" fps")
         self.fps_spin.setValue(30.0)
         self.fps_spin.valueChanged.connect(self._on_fps_spin_changed)
         self.eff_fps_lbl = QLabel("Eff: —")
         self.eff_fps_lbl.setStyleSheet("color: #bdc6d6;")
         fps_row.addWidget(self.fps_spin)
+        fps_row.addWidget(QLabel("fps"))
+        fps_row.addSpacing(4)
         fps_row.addWidget(self.eff_fps_lbl, stretch=1)
         fps_form.addRow(fps_row)
 
@@ -790,19 +802,22 @@ class MainWindow(QMainWindow):
         gain_grp = QWidget()
         gain_grp.setWindowTitle("Gain (Manual)")
         gain_form = QFormLayout(gain_grp)
+        gain_form.setHorizontalSpacing(6)
         gain_form.setVerticalSpacing(4)
         gain_form.setContentsMargins(6, 4, 6, 4)
 
         gain_row = QHBoxLayout()
+        gain_row.setSpacing(4)
         self.gain_spin = QDoubleSpinBox()
         self.gain_spin.setRange(0.0, 48.0)
         self.gain_spin.setDecimals(1)
         self.gain_spin.setSingleStep(0.5)
-        self.gain_spin.setSuffix(" dB")
         self.gain_spin.valueChanged.connect(self._on_gain_spin_changed)
         self.actual_gain_lbl = QLabel("HW: —")
         self.actual_gain_lbl.setStyleSheet("color: #bdc6d6;")
         gain_row.addWidget(self.gain_spin)
+        gain_row.addWidget(QLabel("dB"))
+        gain_row.addSpacing(4)
         gain_row.addWidget(self.actual_gain_lbl, stretch=1)
         gain_form.addRow(gain_row)
 
@@ -822,6 +837,7 @@ class MainWindow(QMainWindow):
         fmt_form.setContentsMargins(6, 4, 6, 4)
 
         fmt_top = QHBoxLayout()
+        fmt_top.setSpacing(6)
         self._sensor_caps_sig: tuple[int, int, int, int, tuple[int, ...]] | None = None
         self.bit_depth_combo = QComboBox()
         self.bit_depth_combo.addItem("RAW12", 12)
@@ -839,6 +855,7 @@ class MainWindow(QMainWindow):
         fmt_form.addRow(fmt_top)
 
         roi_xy = QHBoxLayout()
+        roi_xy.setSpacing(4)
         self.roi_x_spin = QSpinBox()
         self.roi_x_spin.setRange(0, 1576)
         self.roi_x_spin.setSingleStep(8)
@@ -854,16 +871,19 @@ class MainWindow(QMainWindow):
         self.roi_h_spin.setSingleStep(4)
         self.roi_h_spin.setValue(1096)
         roi_xy.addWidget(QLabel("X:"))
-        roi_xy.addWidget(self.roi_x_spin)
+        roi_xy.addWidget(self.roi_x_spin, stretch=1)
+        roi_xy.addSpacing(4)
         roi_xy.addWidget(QLabel("Y:"))
-        roi_xy.addWidget(self.roi_y_spin)
+        roi_xy.addWidget(self.roi_y_spin, stretch=1)
         fmt_form.addRow(roi_xy)
 
         roi_wh = QHBoxLayout()
+        roi_wh.setSpacing(4)
         roi_wh.addWidget(QLabel("W:"))
-        roi_wh.addWidget(self.roi_w_spin)
+        roi_wh.addWidget(self.roi_w_spin, stretch=1)
+        roi_wh.addSpacing(4)
         roi_wh.addWidget(QLabel("H:"))
-        roi_wh.addWidget(self.roi_h_spin)
+        roi_wh.addWidget(self.roi_h_spin, stretch=1)
         self.apply_fmt_btn = QPushButton("Apply")
         self.apply_fmt_btn.clicked.connect(self._send_format)
         roi_wh.addWidget(self.apply_fmt_btn)
@@ -877,6 +897,7 @@ class MainWindow(QMainWindow):
         disp_form.setContentsMargins(6, 4, 6, 4)
 
         bw_row = QHBoxLayout()
+        bw_row.setSpacing(4)
         self.black_spin = QSpinBox()
         self.black_spin.setRange(0, 4094)
         self.black_spin.setValue(0)
@@ -887,11 +908,13 @@ class MainWindow(QMainWindow):
         self.white_spin.valueChanged.connect(self._update_display_params)
         bw_row.addWidget(QLabel("Black:"))
         bw_row.addWidget(self.black_spin, stretch=1)
+        bw_row.addSpacing(4)
         bw_row.addWidget(QLabel("White:"))
         bw_row.addWidget(self.white_spin, stretch=1)
         disp_form.addRow(bw_row)
 
         gc_row = QHBoxLayout()
+        gc_row.setSpacing(4)
         self.gamma_spin = QDoubleSpinBox()
         self.gamma_spin.setRange(0.2, 4.0)
         self.gamma_spin.setSingleStep(0.1)
@@ -909,6 +932,7 @@ class MainWindow(QMainWindow):
         disp_form.addRow(gc_row)
 
         stretch_btns = QHBoxLayout()
+        stretch_btns.setSpacing(6)
         self.auto_stretch_btn = QPushButton("Auto Stretch")
         self.auto_stretch_btn.clicked.connect(self._auto_stretch)
         self.reset_stretch_btn = QPushButton("Reset")
@@ -1035,23 +1059,52 @@ class MainWindow(QMainWindow):
         return fixed + QSize(width_px, round(width_px / self.frame_ratio))
 
     def _size_to_layout(self, width: float) -> None:
+        if self._windowed_width is not None or self.isMaximized() or self.isFullScreen():
+            return
         # Publish a single allowed size to the compositor. Desktop snap, session
         # restore and external resize requests then use the same bounds as our grips.
         self.setFixedSize(self.proportional_size(width))
 
     def _toggle_maximized(self) -> None:
-        if self._restore_geometry is not None:
-            geometry = self._restore_geometry
-            self._restore_geometry = None
-            self._size_to_layout(geometry.width())
-            if not QApplication.platformName().startswith("wayland"):
-                self.move(geometry.topLeft())
+        if self.isMaximized():
+            self.showNormal()
             return
-        self._restore_geometry = self.geometry()
-        area = self.screen().availableGeometry()
-        self._size_to_layout(area.width())
-        if not QApplication.platformName().startswith("wayland"):
-            self.move(area.center() - self.rect().center())
+        if self._windowed_width is not None:
+            return
+        self._windowed_width = self.width()
+        self.shortcut_resize.hide()
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(self._unconstrained_max_size)
+        self.canvas.reset_view()
+        if QApplication.platformName().startswith("wayland") and self.canvas.isValid():
+            # Wayland applies the new size limits when the next frame is committed.
+            self.canvas.frameSwapped.connect(
+                lambda: QTimer.singleShot(0, self.showMaximized),
+                Qt.ConnectionType.SingleShotConnection,
+            )
+        else:
+            self.showMaximized()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._place_resize_handles()
+            maximized = self.isMaximized()
+            if self._maximize_button is not None:
+                icon = (QStyle.StandardPixmap.SP_TitleBarNormalButton if maximized
+                        else QStyle.StandardPixmap.SP_TitleBarMaxButton)
+                self._maximize_button.setIcon(self.style().standardIcon(icon))
+            if self._windowed_width is not None and not maximized:
+                QTimer.singleShot(0, self._restore_windowed_size)
+
+    def _restore_windowed_size(self) -> None:
+        if self.isMaximized() or self.isMinimized() or self.isFullScreen():
+            return
+        width = self._windowed_width
+        if width is not None:
+            self._windowed_width = None
+            self.centralWidget().layout().activate()
+            self._size_to_layout(width)
 
     @Slot(str, str, "qlonglong")
     def _desktop_shortcut(self, component, action, timestamp):
@@ -1298,19 +1351,21 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("Dark RAW Calibration (SoC)")
         form = QFormLayout(dialog)
+        form.setHorizontalSpacing(6)
         instructions = QLabel(
             "Cover the lens or sensor completely. Dark frames and the bad-pixel map "
             "are stored directly on the camera SoC."
         )
         instructions.setWordWrap(True)
         form.addRow(instructions)
-        exp = QLineEdit(DEFAULT_EXPOSURES)
+        default_times, _ = dark_settings(DEFAULT_EXPOSURES, DEFAULT_GAINS)
+        exp = QLineEdit(", ".join(f"{time_us / 1000:g}" for time_us in default_times))
         gain = QLineEdit(DEFAULT_GAINS)
         count = QComboBox()
         for n in (3, 5, 7, 9):
             count.addItem(str(n), n)
         count.setCurrentText(str(DEFAULT_FRAMES))
-        form.addRow("Integration times", exp)
+        form.addRow("Integration times (ms)", exp)
         form.addRow("Analogue gain (dB)", gain)
         form.addRow("Frames per setting", count)
         save_local = QCheckBox("Also save a local copy of dark RAW frames on this PC")
@@ -1324,7 +1379,7 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         try:
-            exposures, gains = dark_settings(exp.text(), gain.text())
+            exposures, gains = dark_settings(exp.text(), gain.text(), default_exposure_unit="ms")
         except (ValueError, argparse.ArgumentTypeError) as exc:
             QMessageBox.warning(self, "Dark RAW Capture", str(exc))
             return
@@ -2142,11 +2197,12 @@ def main() -> None:
     fmt.setSwapInterval(0)
     QSurfaceFormat.setDefaultFormat(fmt)
 
-    # XWayland permits anchoring the opposite corner when dragging left/top.
     if os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
-        os.environ.setdefault("QT_QPA_PLATFORM", "xcb;wayland")
+        os.environ.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
     QApplication.setApplicationName("rawcam-viewer")
     app = QApplication(sys.argv)
+    app.setDesktopFileName("rawcam-viewer")
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("rawcam-viewer.png"))))
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

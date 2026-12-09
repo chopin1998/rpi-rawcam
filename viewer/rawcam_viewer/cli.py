@@ -50,11 +50,11 @@ def gain_db(value: str) -> float:
     return parsed
 
 
-def exposure_us(value: str) -> int:
-    match = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)(us|ms|s)", value)
-    if not match:
+def exposure_us(value: str, *, default_unit: str | None = None) -> int:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)(us|ms|s)?", value)
+    if not match or not (unit := match[2] or default_unit):
         raise argparse.ArgumentTypeError("specify a duration with us, ms or s (e.g. 12.5ms)")
-    scale = {"us": 1, "ms": 1000, "s": 1_000_000}[match[2]]
+    scale = {"us": 1, "ms": 1000, "s": 1_000_000}[unit]
     duration = float(match[1]) * scale
     if not 10 <= duration <= 10_000_000:
         raise argparse.ArgumentTypeError("expected an exposure from 10us to 10s")
@@ -72,8 +72,10 @@ def roi_fields(value: str) -> dict[str, int]:
     return fields
 
 
-def dark_settings(exposures: str, gains: str) -> tuple[list[int], list[float]]:
-    return ([exposure_us(value.strip()) for value in exposures.split(",")],
+def dark_settings(
+    exposures: str, gains: str, *, default_exposure_unit: str | None = None,
+) -> tuple[list[int], list[float]]:
+    return ([exposure_us(value.strip(), default_unit=default_exposure_unit) for value in exposures.split(",")],
             [gain_db(value.strip()) for value in gains.split(",")])
 
 
