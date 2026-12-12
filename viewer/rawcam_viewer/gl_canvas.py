@@ -1,4 +1,4 @@
-"""OpenGL 3.3 Core GPU-accelerated RAW10/RAW12 unpacker & viewer widget."""
+"""OpenGL 3.3 Core GPU-accelerated monochrome RAW unpacker & viewer widget."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ in vec2 v_uv;
 out vec4 frag_color;
 
 uniform usampler2D u_tex;
-uniform int u_fmt;         // 1=Y10P, 2=Y12P, 3=Y10, 4=Y12, 5=Y8_PREVIEW
+uniform int u_fmt;         // 1=Y10P, 2=Y12P, 3=Y10, 4=Y12, 5=Y8_PREVIEW, 8=Y16_BE
 uniform int u_width;
 uniform int u_height;
 uniform float u_black;
@@ -100,11 +100,11 @@ uint fetch_raw(int x, int y) {
         uint lsb = texelFetch(u_tex, ivec2(base + 4, y), 0).r;
         uint lo = (lsb >> uint(lane * 2)) & 0x03u;
         return (hi << 2u) | lo;
-    } else if (u_fmt == 3 || u_fmt == 4) {
-        // Y10 / Y12 unpacked uint16 LE
+    } else if (u_fmt == 3 || u_fmt == 4 || u_fmt == 8) {
+        // Unpacked Y10/Y12 are little-endian. RP1 IMX585 RAW16 is MSB first.
         uint lo = texelFetch(u_tex, ivec2(x * 2, y), 0).r;
         uint hi = texelFetch(u_tex, ivec2(x * 2 + 1, y), 0).r;
-        return (hi << 8u) | lo;
+        return u_fmt == 8 ? ((lo << 8u) | hi) : ((hi << 8u) | lo);
     } else {
         // Y8_PREVIEW
         return texelFetch(u_tex, ivec2(x, y), 0).r;
@@ -383,10 +383,12 @@ class RawGLCanvas(QOpenGLWidget):
         buf = frame.payload
         row = y * hdr.stride
         fmt = hdr.pixel_format
-        if fmt in (PixelFormat.Y10, PixelFormat.Y12):
+        if fmt in (PixelFormat.Y10, PixelFormat.Y12, PixelFormat.Y16_BE):
             off = row + x * 2
             if off + 1 >= len(buf):
                 return None
+            if fmt == PixelFormat.Y16_BE:
+                return (buf[off] << 8) | buf[off + 1]
             return buf[off] | (buf[off + 1] << 8)
         if fmt == PixelFormat.Y12P:
             off = row + (x >> 1) * 3

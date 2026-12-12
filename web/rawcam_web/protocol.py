@@ -19,6 +19,7 @@ assert HEADER_STRUCT.size == 64
 
 
 class PixelFormat(IntEnum):
+    Y16_BE = 8      # RP1-CFE pass-through, high byte first
     Y10P = 1
     Y12P = 2
     Y10 = 3
@@ -29,6 +30,9 @@ class PixelFormat(IntEnum):
 
 
 FLAG_LOSSLESS = 1 << 0
+FLAG_HDR = 1 << 4
+FLAG_CCMP = 1 << 5
+FLAG_BINNING = 1 << 6
 FLAG_PREVIEW = 1 << 1
 FLAG_KEYFRAME = 1 << 2
 FLAG_RESTORE_WARNING = 1 << 3
@@ -203,8 +207,11 @@ def unpack_to_u16(frame: FramePacket) -> np.ndarray:
         out[:, 3::4] = (packed[:, :, 3] << 2) | ((b4 >> 6) & 0x03)
         return out
 
+    if fmt == PixelFormat.Y16_BE:
+        return rows[:, : w * 2].view(">u2").astype(np.uint16)
+
     if fmt in (PixelFormat.Y10, PixelFormat.Y12):
-        return rows[:, : w * 2].view(np.uint16).copy()
+        return rows[:, : w * 2].view('<u2').copy()
 
     if fmt == PixelFormat.Y8_PREVIEW:
         return rows[:, :w].astype(np.uint16)

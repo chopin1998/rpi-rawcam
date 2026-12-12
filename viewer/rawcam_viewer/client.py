@@ -217,6 +217,7 @@ class MjpegDecoder:
 class ControlWorker(QThread):
     """Non-blocking background worker for camera control RPCs with command coalescing."""
 
+    sensor_received = Signal(dict)
     status_received = Signal(dict, bool)  # status, sync_inputs
     error_occurred = Signal(str)
 
@@ -230,6 +231,8 @@ class ControlWorker(QThread):
 
     def enqueue(self, payload: dict[str, Any], sync_inputs: bool = False) -> None:
         cmd = str(payload.get("cmd", ""))
+        if cmd == "set_sensor_control":
+            cmd += "/" + str(payload["name"])
         with self._cv:
             if cmd not in self._pending:
                 self._order.append(cmd)
@@ -255,7 +258,12 @@ class ControlWorker(QThread):
                 continue
             try:
                 st = self._ctrl.send_cmd(payload)
-                self.status_received.emit(st, sync_inputs)
+                if payload["cmd"] in ("get_sensor_controls", "set_sensor_control"):
+                    self.sensor_received.emit(st)
+                    if payload["cmd"] == "set_sensor_control":
+                        self.enqueue({"cmd": "get_status"}, sync_inputs=True)
+                else:
+                    self.status_received.emit(st, sync_inputs)
             except Exception as exc:
                 if not self._stop_event.is_set():
                     self.error_occurred.emit(f"{payload.get('cmd')}: {exc}")

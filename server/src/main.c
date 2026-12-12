@@ -96,7 +96,8 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
     bpos += snprintf(bdepths + bpos, sizeof(bdepths) - (size_t)bpos, "[");
     bool has12 = (s->format_cap_mask & 0x4u) != 0;
     bool has10 = (s->format_cap_mask & 0x2u) != 0;
-    if (!has12 && !has10) { has12 = true; has10 = true; }
+    if (s->format_cap_mask & 8u) bpos += snprintf(bdepths+bpos,sizeof(bdepths)-(size_t)bpos,"16");
+    else if (!has12 && !has10) { has12 = true; has10 = true; }
     if (has12) bpos += snprintf(bdepths + bpos, sizeof(bdepths) - (size_t)bpos, "12%s", has10 ? "," : "");
     if (has10) bpos += snprintf(bdepths + bpos, sizeof(bdepths) - (size_t)bpos, "10");
     snprintf(bdepths + bpos, sizeof(bdepths) - (size_t)bpos, "]");
@@ -115,8 +116,8 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
         "\"stream_mode\":\"%s\",\"available_stream_modes\":%s,\"exposure_mode\":\"%s\","
         "\"min_exposure_us\":%u,\"max_exposure_us\":%u,"
         "\"target_exposure_us\":%u,\"actual_exposure_us\":%u,"
-        "\"gain_mode\":\"%s\",\"max_gain_db\":%.2f,\"target_gain_db\":%.2f,\"actual_gain_db\":%.2f,"
-        "\"target_fps\":%.2f,\"effective_fps\":%.2f,\"sensor_min_fps\":%.2f,\"sensor_max_fps\":%.2f,\"measured_fps\":%.2f,"
+        "\"gain_mode\":\"%s\",\"min_gain_db\":%.2f,\"max_gain_db\":%.2f,\"target_gain_db\":%.2f,\"actual_gain_db\":%.2f,"
+        "\"target_fps\":%.5f,\"effective_fps\":%.5f,\"sensor_min_fps\":%.5f,\"sensor_max_fps\":%.2f,\"measured_fps\":%.2f,"
         "\"fps_clamped_by_exposure\":%s,"
         "\"frame_seq\":%llu,\"dropped_frames\":%llu,\"streaming\":%s,"
         "\"camera_recovery\":\"%s\",\"recovery_attempts\":%llu,\"recovery_error\":\"%s\"}}\n",
@@ -133,7 +134,7 @@ static int format_status_json(const CameraStatus *s, char *buf, size_t sz) {
         s->stream_mode, modes, s->exposure_mode,
         s->min_exposure_us, s->max_exposure_us,
         s->target_exposure_us, s->actual_exposure_us,
-        s->gain_mode, s->max_gain_db, s->target_gain_db, s->actual_gain_db,
+        s->gain_mode, s->min_gain_db, s->max_gain_db, s->target_gain_db, s->actual_gain_db,
         s->target_fps, s->effective_fps, s->sensor_min_fps, s->sensor_max_fps, s->measured_fps,
         s->fps_clamped_by_exposure ? "true" : "false",
         (unsigned long long)s->frame_seq, (unsigned long long)s->dropped_frames,
@@ -192,6 +193,18 @@ static void handle_command(Camera *cam, const char *line, char *resp, size_t res
 
     if (strcmp(cmd, "get_status") == 0) {
         /* return status below */
+    } else if (!strcmp(cmd, "get_sensor_controls") || !strcmp(cmd, "set_sensor_control")) {
+        char name[32];
+        double value = 0;
+        bool write = !strcmp(cmd, "set_sensor_control");
+        if (write && (!json_get_string(line, "name", name, sizeof(name)) ||
+                      !json_get_double(line, "value", &value) || !isfinite(value) ||
+                      value < 0 || value > INT_MAX || floor(value) != value)) {
+            snprintf(resp, resp_sz, "{\"ok\":false,\"error\":\"expected a control name and integer value\"}\n");
+            return;
+        }
+        ok = camera_native_controls(cam, write ? name : NULL, (int)value, resp, resp_sz, err, sizeof(err));
+        if (ok) return;
     } else if (strcmp(cmd, "reset_camera") == 0) {
         camera_request_reset(cam);
     } else if (strcmp(cmd, "set_exposure") == 0) {
@@ -273,7 +286,7 @@ static void *ctrl_client_thread(void *arg) {
 
     char buf[4096];
     size_t used = 0;
-    char resp[2048];
+    char resp[8192];
 
     while (!atomic_load(&g_stop)) {
         struct pollfd pfd = { cfd, POLLIN, 0 };

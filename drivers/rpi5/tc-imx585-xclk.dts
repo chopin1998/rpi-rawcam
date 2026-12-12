@@ -1,0 +1,29 @@
+/dts-v1/;
+/plugin/;
+/ {
+    compatible = "brcm,bcm2835";
+    fragment@0 {
+        target = <&rp1_pwm1>;
+        __overlay__ {
+            status = "okay";
+            /*
+             * Synthesize 48 MHz via RP1_PLL_VIDEO_CORE (2) at 1.344 GHz ->
+             * RP1_PLL_VIDEO_SEC (11) /14 = 96 MHz -> RP1_CLK_PWM1 (18) /2 =
+             * 48 MHz (integer divider, DIV_FRAC = 0). Dividing the 50 MHz XOSC
+             * directly to 48 MHz engages a 25/24 fractional MASH divider that
+             * stretches every 24th cycle to 40 ns (33%/67% INCK duty cycle).
+             */
+            assigned-clocks = <&rp1_clocks 2>,
+                              <&rp1_clocks 11>,
+                              <&rp1_clocks 18>;
+            assigned-clock-rates = <1344000000>,
+                                   <96000000>,
+                                   <48000000>;
+            assigned-clock-parents = <0>,
+                                     <&rp1_clocks 2>,
+                                     <&rp1_clocks 11>;
+            /* Do not switch the fan pin GPIO45 to PWM1. The helper selects GPIO48. */
+            pinctrl-0 = <>;
+        };
+    };
+};

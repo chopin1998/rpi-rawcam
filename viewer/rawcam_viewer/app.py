@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import datetime
 import math
 import os
@@ -54,6 +55,7 @@ from .client import (
     StreamReceiver,
     grab_lossless_snapshot,
 )
+from .sensor_dialog import SensorDialog
 from .gl_canvas import RawGLCanvas
 from .protocol import FramePacket, PixelFormat, save_frame, unpack_to_u16
 
@@ -149,6 +151,58 @@ QStatusBar {
 def diagonal_width_change(dx: float, dy: float, ratio: float) -> float:
     """Project pointer motion onto a corner drag with a fixed image aspect."""
     return (dx + dy / ratio) / (1 + 1 / ratio**2)
+
+
+def deband_preview_frame(frame: FramePacket, window: int = 251) -> FramePacket:
+    """Remove horizontal row-to-row banding for preview display only.
+
+    Computes a robust per-row median (subsampled horizontally), subtracts its
+    high-pass component relative to a vertical moving average so large vertical
+    brightness gradients are preserved, and returns a new FramePacket without
+    mutating the original frame.
+    """
+    hdr = frame.header
+    fmt = hdr.pixel_format
+    if fmt in (PixelFormat.H264, PixelFormat.MJPEG):
+        return frame
+    h, w = hdr.height, hdr.width
+    if h < 4 or w < 8:
+        return frame
+
+    k = min(window | 1, h if h % 2 == 1 else max(1, h - 1))
+    if k < 3:
+        return frame
+
+    def _row_offset(arr2d: np.ndarray) -> np.ndarray:
+        row_med = np.median(arr2d[:, ::8], axis=1).astype(np.float64)
+        pad = k // 2
+        padded = np.pad(row_med, (pad, pad), mode="edge")
+        cs = np.empty(padded.size + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(padded, out=cs[1:])
+        low = (cs[k:] - cs[:-k]) / float(k)
+        return np.rint(row_med - low)
+
+    if fmt == PixelFormat.Y8_PREVIEW:
+        raw = np.frombuffer(frame.payload, dtype=np.uint8)
+        rows = raw[: h * hdr.stride].reshape(h, hdr.stride)[:, :w]
+        corr = _row_offset(rows).astype(np.int16)
+        out = np.clip(rows.astype(np.int16) - corr[:, None], 0, 255).astype(np.uint8)
+        return FramePacket(
+            header=replace(hdr, stride=w, payload_size=w * h),
+            payload=out.tobytes(),
+            restore_warning=frame.restore_warning,
+        )
+
+    arr = unpack_to_u16(frame)
+    corr = _row_offset(arr).astype(np.int32)
+    out = np.clip(arr.astype(np.int32) - corr[:, None], 0, hdr.max_value).astype("<u2")
+    out_fmt = PixelFormat.Y10 if hdr.bit_depth == 10 else PixelFormat.Y12
+    return FramePacket(
+        header=replace(hdr, pixel_format=out_fmt, stride=w * 2, payload_size=w * h * 2),
+        payload=out.tobytes(),
+        restore_warning=frame.restore_warning,
+    )
 
 
 class ResizeHandle(QWidget):
@@ -364,6 +418,7 @@ class MainWindow(QMainWindow):
         self._camera_profile_key: str | None = None
         self._recovery_state: str | None = None
         self._recovery_attempts = 0
+        self._video_lost = False
         self._pending_snapshot: tuple[int, float] | None = None
         self._updating_ui = False
 
@@ -507,7 +562,7 @@ class MainWindow(QMainWindow):
 
         for command, field, saved_field, minimum, maximum in (
             ("set_exposure", "exposure_us", "target_exposure_us", 10, 10_000_000),
-            ("set_gain", "gain_db", "target_gain_db", 0, 48),
+            ("set_gain", "gain_db", "target_gain_db", status.get("min_gain_db", 0), status.get("max_gain_db", 48)),
             ("set_fps", "target_fps", "target_fps", 0.1, 240),
         ):
             value = saved.get(saved_field)
@@ -593,14 +648,14 @@ class MainWindow(QMainWindow):
         self.stream_mode_combo.currentIndexChanged.connect(self._on_stream_mode_changed)
         view_bar.addWidget(self.stream_mode_combo)
 
-        self.save_btn = QPushButton("Snap 12-bit Lossless")
-        self.save_btn.setToolTip("Fetches a genuine full-resolution 10/12-bit lossless RAW frame from RPi (port 5602)")
+        self.save_btn = QPushButton("Snap Lossless RAW")
+        self.save_btn.setToolTip("Fetches a lossless RAW frame in the current sensor format (port 5602)")
         self.save_btn.clicked.connect(lambda: self._save_current_frame())
         view_bar.addWidget(self.save_btn)
 
         self.reset_camera_btn = QPushButton("Reset Camera")
-        self.reset_camera_btn.setToolTip("Restart the remote camera module and restore the live settings")
-        self.reset_camera_btn.setEnabled(False)
+        self.reset_camera_btn.setToolTip("Reconnect if needed, reinitialize the camera and verify a fresh frame")
+        self.reset_camera_btn.setEnabled(True)
         self.reset_camera_btn.clicked.connect(self._reset_camera)
         view_bar.addWidget(self.reset_camera_btn)
 
@@ -768,7 +823,7 @@ class MainWindow(QMainWindow):
         long_btns.addWidget(self.resume_live_btn)
         long_form.addRow(long_btns)
 
-        self.long_shot_lbl = QLabel("12-bit lossless still without slowing live stream")
+        self.long_shot_lbl = QLabel("Capture a lossless RAW still")
         self.long_shot_lbl.setStyleSheet("color: #bdc6d6;")
         self.long_shot_lbl.setWordWrap(True)
         long_form.addRow(self.long_shot_lbl)
@@ -840,6 +895,18 @@ class MainWindow(QMainWindow):
         self.gain_slider.setObjectName("gainSlider")
         self.gain_slider.setAccessibleName("Gain (dB)")
         gain_form.addRow("Gain (dB)", self.gain_slider)
+        self.hcg_chk = QCheckBox("HCG")
+        self.hcg_chk.setToolTip("IMX585 High Conversion Gain (requires gain ≥ 10.2 dB)")
+        self.hcg_chk.hide()
+        self.hcg_chk.toggled.connect(self._on_hcg_toggled)
+        self.sensor_btn = QPushButton("IMX585 sensor controls…")
+        self.sensor_btn.hide()
+        self.sensor_btn.clicked.connect(self._open_sensor_controls)
+        sensor_row = QHBoxLayout()
+        sensor_row.setSpacing(6)
+        sensor_row.addWidget(self.hcg_chk)
+        sensor_row.addWidget(self.sensor_btn, stretch=1)
+        gain_form.addRow(sensor_row)
 
         for spin in (self.spot_pct_spin, self.exp_ms_spin, self.long_exp_spin,
                      self.long_gain_spin, self.fps_spin, self.gain_spin):
@@ -957,6 +1024,11 @@ class MainWindow(QMainWindow):
         stretch_btns.addWidget(self.auto_stretch_btn)
         stretch_btns.addWidget(self.reset_stretch_btn)
         disp_form.addRow(stretch_btns)
+
+        self.deband_chk = QCheckBox("Row De-band (Preview)")
+        self.deband_chk.setToolTip("Preview-only horizontal banding filter (never modifies saved RAW snapshots)")
+        self.deband_chk.toggled.connect(lambda _=False: self._refresh_corrected_display())
+        disp_form.addRow(self.deband_chk)
 
         self.preview = PreviewArea(self.canvas, panel, (exp_grp, gain_grp, fps_grp, long_grp,
                                                          spot_grp, fmt_grp, disp_grp))
@@ -1164,7 +1236,9 @@ class MainWindow(QMainWindow):
         repairs = None
         apply_on = self.bad_pixels_enabled.isChecked()
         mark_on = self.bad_pixel_markers.isChecked()
-        if self._bad_pixels is not None and (apply_on or mark_on):
+        if self._bad_pixels is not None and frame.header.readout_label != "SDR":
+            self.pixel_fits_lbl.setText("SDR bad-pixel map inactive for this readout")
+        elif self._bad_pixels is not None and (apply_on or mark_on):
             if frame.header.is_lossless and frame.header.bit_depth == self._bad_pixels.bit_depth:
                 frame, repairs = self._bad_pixels.correct(frame, apply=apply_on)
                 count = len(repairs.x) if repairs is not None else 0
@@ -1180,6 +1254,8 @@ class MainWindow(QMainWindow):
             self.pixel_fits_lbl.setText(f"Hot pixels: paused ({self._bad_pixels.pixel_count})")
         else:
             self.pixel_fits_lbl.clear()
+        if self.deband_chk.isChecked():
+            frame = deband_preview_frame(frame)
         self.canvas.set_frame(frame, repairs if mark_on else None)
         if dimensions != self._layout_frame_size:
             self._layout_frame_size = dimensions
@@ -1188,6 +1264,8 @@ class MainWindow(QMainWindow):
 
     def _correct_raw(self, frame: FramePacket) -> FramePacket:
         if self._bad_pixels is not None and self.bad_pixels_enabled.isChecked():
+            if frame.header.readout_label != "SDR":
+                raise ValueError("Disable SDR bad-pixel correction to save this sensor readout unchanged")
             return self._bad_pixels.apply(frame)
         return frame
 
@@ -1518,13 +1596,38 @@ class MainWindow(QMainWindow):
         self.roi_h_spin.setValue(h)
 
     # --- Connection lifecycle ---
+    def _on_sensor_controls_received(self, state: dict[str, Any]) -> None:
+        hcg = state.get("hcg")
+        if isinstance(hcg, dict) and "value" in hcg:
+            with QSignalBlocker(self.hcg_chk):
+                self.hcg_chk.setChecked(bool(hcg["value"]))
+            self.hcg_chk.setEnabled(bool(hcg.get("writable", True)))
+
+    def _on_hcg_toggled(self, checked: bool) -> None:
+        if self._updating_ui or self._ctrl_worker is None or not self._ctrl.connected:
+            return
+        if checked and self.gain_spin.value() < 10.2:
+            self._set_gain_ui_and_send(10.2)
+        self._ctrl_worker.enqueue(
+            {"cmd": "set_sensor_control", "name": "hcg", "value": 1 if checked else 0},
+            sync_inputs=False,
+        )
+
+    def _open_sensor_controls(self) -> None:
+        if self._ctrl_worker:
+            dlg = SensorDialog(self._ctrl_worker, self)
+            try:
+                dlg.exec()
+            finally:
+                dlg.deleteLater()
+
     def _toggle_connect(self) -> None:
         if self._ctrl.connected:
             self._disconnect()
         else:
             self._connect()
 
-    def _connect(self) -> None:
+    def _connect(self, *, for_reset: bool = False) -> None:
         host = self.host_edit.text().strip()
         cport = self.ctrl_port_spin.value()
         sport = self.stream_port_spin.value()
@@ -1532,7 +1635,10 @@ class MainWindow(QMainWindow):
             st = self._ctrl.connect(host, cport)
         except Exception as exc:
             self._ctrl.close()
-            QMessageBox.critical(self, "Connection Error", f"Failed to connect to {host}:{cport}\n\n{exc}")
+            if for_reset:
+                self.status_lbl.setText(f"Cannot reach camera service at {host}:{cport}. Check Pi power and network, then retry Reset Camera. ({exc})")
+            else:
+                QMessageBox.critical(self, "Connection Error", f"Failed to connect to {host}:{cport}\n\n{exc}")
             return
 
         self._layout_frame_size = None
@@ -1541,16 +1647,15 @@ class MainWindow(QMainWindow):
 
         self._ctrl_worker = ControlWorker(self._ctrl, self)
         self._ctrl_worker.status_received.connect(self._apply_status_to_ui)
-        self._ctrl_worker.error_occurred.connect(lambda msg: self.status_lbl.setText(f"Control error: {msg}"))
-        self._restore_camera_profile(self._ctrl_worker, st, self._camera_profile_key)
+        self._ctrl_worker.sensor_received.connect(self._on_sensor_controls_received)
+        self._ctrl_worker.error_occurred.connect(self._on_control_error)
+        if not for_reset and st.get("camera_recovery", "ok") == "ok":
+            self._restore_camera_profile(self._ctrl_worker, st, self._camera_profile_key)
+        if st.get("camera_model") == "IMX585" and st.get("platform") == "rpi5":
+            self._ctrl_worker.enqueue({"cmd": "get_sensor_controls"}, sync_inputs=False)
         self._ctrl_worker.start()
 
-        self._stream = StreamReceiver(host, sport, self)
-        self._stream.frame_available.connect(self._on_frame_available)
-        self._stream.stats_updated.connect(self._on_stats_updated)
-        self._stream.connection_lost.connect(self._on_stream_lost)
-        self._stream.start()
-
+        self._start_stream(host, sport)
         self._poll_timer.start()
         self.connect_btn.setText("Disconnect")
         self.host_edit.setReadOnly(True)
@@ -1566,7 +1671,25 @@ class MainWindow(QMainWindow):
         map_message = f" · Bad-pixel map loaded ({self._bad_pixels.pixel_count} pixels)" if self._bad_pixels is not None else ""
         self.status_lbl.setText(f"Connected to {host} — {st.get('camera_model', 'RAWCam')} ({meta}){map_message}")
 
+    def _start_stream(self, host: str, sport: int) -> None:
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream.finished.connect(self._stream.deleteLater)
+            if self._stream.isFinished():
+                self._stream.deleteLater()
+        self._video_lost = False
+        self._stream = StreamReceiver(host, sport, self)
+        self._stream.frame_available.connect(self._on_frame_available)
+        self._stream.stats_updated.connect(self._on_stats_updated)
+        self._stream.connection_lost.connect(self._on_stream_lost)
+        self._stream.start()
+
     def _disconnect(self) -> None:
+        self.hcg_chk.hide()
+        with QSignalBlocker(self.hcg_chk):
+            self.hcg_chk.setChecked(False)
+        self.sensor_btn.hide()
+        self.actual_gain_lbl.setStyleSheet("color: #bdc6d6;")
         if self._dark_worker is not None:
             self._dark_worker.requestInterruption()
         self._bad_pixels = None
@@ -1598,9 +1721,10 @@ class MainWindow(QMainWindow):
         self._pending_snapshot = None
         self._recovery_state = None
         self._recovery_attempts = 0
+        self._video_lost = False
         self.recovery_lbl.clear()
         self.recovery_lbl.hide()
-        self.reset_camera_btn.setEnabled(False)
+        self.reset_camera_btn.setEnabled(True)
         self.save_btn.setEnabled(True)
         self.long_shot_btn.setEnabled(True)
         self._spot_job = None
@@ -1623,12 +1747,29 @@ class MainWindow(QMainWindow):
         self.stats_lbl.setText("")
 
     def _on_stream_lost(self, msg: str) -> None:
-        self._disconnect()
-        self.status_lbl.setText(f"Stream lost: {msg}")
+        if self.sender() is not self._stream:
+            return
+        # Control and video use distinct TCP connections. Keep a working
+        # control channel available even when the video socket disappears.
+        self._video_lost = True
+        self.status_lbl.setText(f"Preview lost. Click Reset Camera to recover. ({msg})")
+
+    def _on_control_error(self, msg: str) -> None:
+        if self.sender() is not self._ctrl_worker:
+            return
+        if not self._ctrl.connected:
+            self._disconnect()
+            self.status_lbl.setText(f"Camera service disconnected. Retry Reset Camera when the Pi is online. ({msg})")
+        else:
+            self.status_lbl.setText(f"Control error: {msg}")
 
     def _reset_camera(self) -> None:
         if self._dark_worker is not None:
             return
+        if not self._ctrl.connected:
+            if self._ctrl_worker is not None:
+                self._disconnect()
+            self._connect(for_reset=True)
         if self._ctrl_worker is None or self._recovery_state not in ("ok", "failed"):
             return
         self._show_recovery_status({**self._last_status, "camera_recovery": "pending"})
@@ -1655,6 +1796,9 @@ class MainWindow(QMainWindow):
             self._recovery_state == "recovering" or attempts > self._recovery_attempts
         ):
             self.recovery_lbl.setText("Camera recovered")
+            if self._video_lost:
+                self._start_stream(self.host_edit.text().strip(), self.stream_port_spin.value())
+                self.status_lbl.setText("Camera recovered. Reconnecting preview…")
         self.recovery_lbl.setVisible(bool(self.recovery_lbl.text()) and state is not None)
         self._recovery_state = state
         self._recovery_attempts = attempts
@@ -1681,6 +1825,8 @@ class MainWindow(QMainWindow):
             # Keep displaying the captured long-exposure still until user clicks Resume Live
             return
         self._latest_frame = frame
+        if self.status_lbl.text() == "Camera recovered. Reconnecting preview…":
+            self.status_lbl.setText("Live preview restored")
         self._sync_display_range(frame.header.max_value)
         self._display_frame(frame)
         if self._spot_job is not None:
@@ -1725,8 +1871,8 @@ class MainWindow(QMainWindow):
         exp_ms = frame.header.exposure_us / 1000.0
         gain_db = frame.header.gain_db_x10 / 10.0
         msg = (
-            f"Still: {frame.header.width}×{frame.header.height} RAW{frame.header.bit_depth} "
-            f"({exp_ms:.1f} ms, {gain_db:.1f} dB) — click 'Snap 12-bit Lossless' to save or 'Resume Live'"
+            f"Still: {frame.header.readout_label} {frame.header.width}×{frame.header.height} RAW{frame.header.bit_depth} "
+            f"({exp_ms:.1f} ms, {gain_db:.1f} dB) — click 'Snap Lossless RAW' to save or 'Resume Live'"
         )
         if frame.restore_warning:
             msg = f"Still captured and available to save. Warning: {frame.restore_warning}"
@@ -1846,7 +1992,7 @@ class MainWindow(QMainWindow):
                 changed = True
         elif ctrl_mode == "gain":
             delta_db = 20.0 * math.log10(ratio)
-            new_gain_db = round(max(0.0, min(48.0, cur_gain_db + delta_db)), 1)
+            new_gain_db = round(max(self.gain_spin.minimum(), min(self.gain_spin.maximum(), cur_gain_db + delta_db)), 1)
             if abs(new_gain_db - cur_gain_db) >= 0.2:
                 self._set_gain_ui_and_send(new_gain_db)
                 changed = True
@@ -1860,7 +2006,7 @@ class MainWindow(QMainWindow):
                     changed = True
             elif ratio < 1.0 and cur_gain_db > 0.2:
                 delta_db = 20.0 * math.log10(ratio)
-                new_gain_db = round(max(0.0, min(48.0, cur_gain_db + delta_db)), 1)
+                new_gain_db = round(max(self.gain_spin.minimum(), min(self.gain_spin.maximum(), cur_gain_db + delta_db)), 1)
                 self._set_gain_ui_and_send(new_gain_db)
                 changed = True
             elif ratio < 1.0:
@@ -1870,7 +2016,7 @@ class MainWindow(QMainWindow):
                     changed = True
             else:
                 delta_db = 20.0 * math.log10(ratio)
-                new_gain_db = round(max(0.0, min(48.0, cur_gain_db + delta_db)), 1)
+                new_gain_db = round(max(self.gain_spin.minimum(), min(self.gain_spin.maximum(), cur_gain_db + delta_db)), 1)
                 if abs(new_gain_db - cur_gain_db) >= 0.2:
                     self._set_gain_ui_and_send(new_gain_db)
                     changed = True
@@ -1918,6 +2064,11 @@ class MainWindow(QMainWindow):
         if self._ctrl_worker is None or not self._ctrl.connected:
             return
         gain_db = self.gain_spin.value()
+        if self._last_status.get("camera_model") == "IMX585":
+            gain_db = round(round(gain_db / 0.3) * 0.3, 1)
+            with QSignalBlocker(self.gain_spin), QSignalBlocker(self.gain_slider):
+                self.gain_spin.setValue(gain_db)
+                self.gain_slider.setValue(round(gain_db * 10))
         self._ctrl_worker.enqueue({"cmd": "set_gain", "mode": "manual", "gain_db": gain_db}, sync_inputs=False)
 
     def _send_fps(self) -> None:
@@ -1956,7 +2107,9 @@ class MainWindow(QMainWindow):
         max_exp_us = max(500000, int(st.get("max_exposure_us", 10000000)))
         max_gain_db = max(1.0, float(st.get("max_gain_db", 48.0)))
 
-        sig = (sw, sh, min_w, min_h, bds, min_exp_us, max_exp_us, round(max_gain_db, 1))
+        min_gain_db = float(st.get("min_gain_db", 0))
+        gain_step = 0.3 if st.get("camera_model") == "IMX585" else 0.5
+        sig = (sw, sh, min_w, min_h, bds, min_exp_us, max_exp_us, round(max_gain_db, 1), min_gain_db, gain_step)
         if sig == self._sensor_caps_sig:
             return
         self._sensor_caps_sig = sig
@@ -1968,11 +2121,17 @@ class MainWindow(QMainWindow):
         self.exp_ms_spin.setRange(min_exp_ms, min(500.0, max_exp_ms))
         self.exp_slider.setValue(self._ms_to_slider(self.exp_ms_spin.value()))
         self.long_exp_spin.setRange(500.0, max_exp_ms)
-        self.gain_spin.setRange(0.0, max_gain_db)
-        self.long_gain_spin.setRange(0.0, max_gain_db)
-        self.gain_slider.setRange(0, int(round(max_gain_db * 10.0)))
-        self.long_shot_lbl.setText(f"12-bit still (500–{int(max_exp_ms)} ms HW max)")
+        self.gain_spin.setSingleStep(gain_step)
+        self.gain_spin.setRange(min_gain_db, max_gain_db)
+        self.long_gain_spin.setSingleStep(gain_step if gain_step == 0.3 else 1.0)
+        self.long_gain_spin.setRange(min_gain_db, max_gain_db)
+        self.gain_slider.setSingleStep(3 if gain_step == 0.3 else 1)
+        self.gain_slider.setRange(int(round(min_gain_db * 10)), int(round(max_gain_db * 10.0)))
+        self.long_shot_lbl.setText(f"RAW still (500–{int(max_exp_ms)} ms HW max)")
 
+        imx = st.get("camera_model") == "IMX585"
+        self.roi_x_spin.setSingleStep(2 if imx else 8)
+        self.roi_w_spin.setSingleStep(16 if imx else 8)
         self.roi_x_spin.setRange(0, max(0, sw - min_w))
         self.roi_y_spin.setRange(0, max(0, sh - min_h))
         self.roi_w_spin.setRange(min_w, sw)
@@ -2005,7 +2164,7 @@ class MainWindow(QMainWindow):
         labels = {
             "h264": "Hardware H.264 Preview",
             "mjpeg": "Hardware MJPEG Preview",
-            "lossless": "Lossless RAW (10/12-bit)",
+            "lossless": "Lossless RAW",
             "preview8": "8-bit Uncompressed Preview",
         }
         filtered = [m for m in modes if m in labels]
@@ -2043,6 +2202,9 @@ class MainWindow(QMainWindow):
 
     def _apply_status_to_ui(self, st: dict[str, Any], sync_inputs: bool) -> None:
         self._last_status = st
+        is_imx585_rpi5 = st.get("camera_model") == "IMX585" and st.get("platform") == "rpi5"
+        self.hcg_chk.setVisible(is_imx585_rpi5)
+        self.sensor_btn.setVisible(is_imx585_rpi5)
         if self._bad_pixel_identity is not None:
             identity = camera_identity(st, self.host_edit.text().strip(), self.ctrl_port_spin.value())
             if identity != self._bad_pixel_identity:
@@ -2054,7 +2216,14 @@ class MainWindow(QMainWindow):
         self._show_recovery_status(st)
         act_exp_us = st.get("actual_exposure_us", 0)
         self.actual_exp_lbl.setText(f"HW: {act_exp_us / 1000.0:.3f} ms")
-        self.actual_gain_lbl.setText(f"HW: {st.get('actual_gain_db', 0.0):.1f} dB")
+        act_gain_db = float(st.get("actual_gain_db", 0.0))
+        analog_max_x10 = int(st.get("analog_gain_max_x10", 0) or 0)
+        if analog_max_x10 > 0 and act_gain_db > analog_max_x10 / 10.0 + 0.05:
+            self.actual_gain_lbl.setText(f"HW: {act_gain_db:.1f} dB (Digital)")
+            self.actual_gain_lbl.setStyleSheet("color: #fbbf24; font-weight: 600;")
+        else:
+            self.actual_gain_lbl.setText(f"HW: {act_gain_db:.1f} dB")
+            self.actual_gain_lbl.setStyleSheet("color: #bdc6d6;")
 
         eff_fps = st.get("effective_fps", 0.0)
         max_fps = st.get("sensor_max_fps", 60.0)
@@ -2164,7 +2333,7 @@ class MainWindow(QMainWindow):
             host = self.host_edit.text().strip()
             snap_port = self.stream_port_spin.value() + 1  # default 5602
             try:
-                self.status_lbl.setText("Grabbing genuine 10/12-bit lossless RAW snapshot from RPi...")
+                self.status_lbl.setText("Fetching lossless RAW snapshot…")
                 QApplication.processEvents()
                 frame = grab_lossless_snapshot(host, snap_port, timeout=5.0)
             except Exception as exc:
@@ -2179,7 +2348,7 @@ class MainWindow(QMainWindow):
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         default_name = (
             f"rawcam_{frame.header.width}x{frame.header.height}_"
-            f"RAW{frame.header.bit_depth}_{frame.header.pixel_format.name}_{ts}.png"
+            f"{frame.header.readout_label}_RAW{frame.header.bit_depth}_{frame.header.pixel_format.name}_{ts}.png"
         )
         path, _ = QFileDialog.getSaveFileName(
             self,

@@ -175,6 +175,13 @@
       <input id="gainSlider" type="range" min="0" max="480" value="0" />
     </div>
 
+    <details id="sensorCard" class="card hidden">
+      <summary>IMX585 sensor controls</summary>
+      <p class="meta">HCG requires at least 10.2 dB. One black level code adds 4 DN in RAW12.</p>
+      <div id="sensorRows"></div>
+      <button id="sensorRead">Read from sensor</button>
+      <div class="meta" role="status" id="sensorMsg"></div>
+    </details>
     <div class="card">
       <h3>Frame Rate (Adaptive)</h3>
       <div class="row">
@@ -268,9 +275,54 @@ async function apiCmd(payload) {
   });
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || "Command failed");
-  applyStatus(data.status, false);
+  if (!["get_sensor_controls", "set_sensor_control"].includes(payload.cmd)) applyStatus(data.status, false);
   return data.status;
 }
+
+const sensorLabels = {
+  readout_mode: "Readout (ClearHDR experimental)", digital_clamp: "Digital clamp (0 auto, 1 off, 2 on)",
+  pattern_width: "Pattern width code", data_lanes: "CSI-2 data lanes", sync_mode: "Sync role code",
+  hdr_gain_adder: "HDR gain adder code", hdr_blend: "HDR blend code", hdr_low: "HDR low threshold",
+  hdr_high: "HDR high threshold", ccmp_knee1: "CCMP first knee", ccmp_knee2: "CCMP second knee",
+  ccmp_slope1: "CCMP middle slope code", ccmp_slope2: "CCMP high slope code",
+  exposure_lines: "Exposure (lines)", gain_code: "Gain code (0.3 dB)", hcg: "Conversion gain",
+  black_level: "Black level (code)", hflip: "Horizontal flip", vflip: "Vertical flip",
+  vblank: "Vertical blanking (lines)", hblank: "Horizontal blanking (pixels)", test_pattern: "Test pattern",
+  line_us: "Line period (µs)", pixel_rate_hz: "Pixel rate (Hz)", link_frequency_hz: "Link frequency (Hz)",
+  orientation: "Orientation code", rotation_deg: "Mount rotation (°)"
+};
+async function sensorRequest(cmd = "get_sensor_controls", fields = {}) {
+  const card = $("sensorRows");
+  try {
+    const controls = await apiCmd({cmd, ...fields});
+    card.replaceChildren();
+    for (const [name, label] of Object.entries(sensorLabels)) {
+      if (!(name in controls)) continue;
+      const v = controls[name];
+      const row = document.createElement("div"), title = document.createElement("label");
+      row.className = "row"; title.textContent = label; row.append(title); card.append(row);
+      if (!v.writable) {
+        row.append(document.createTextNode(String(v.value ?? v))); continue;
+      }
+      const options = v.options ?? ({hcg:["LCG","HCG"],hflip:["Off","On"],vflip:["Off","On"]})[name];
+      const input = document.createElement(options ? "select" : "input");
+      input.setAttribute("aria-label",label);
+      if (options) options.forEach((text,i) => input.add(new Option(text,i+v.min)));
+      else { input.type = "number"; input.min = v.min; input.max = v.max; input.step = v.step; input.style.width = "85px"; }
+      input.value = v.value;
+      const apply = document.createElement("button"); apply.textContent = "Apply";
+      apply.onclick = () => {
+        if (input.reportValidity() && input.value !== "")
+          sensorRequest("set_sensor_control", {name, value:Number(input.value)});
+      };
+      row.append(input, apply);
+    }
+    $("sensorMsg").textContent = fields.name ? "Applied " + sensorLabels[fields.name] : "";
+    if (cmd === "set_sensor_control") await pollStatus(true);
+  } catch (err) { $("sensorMsg").textContent = err.message; }
+}
+$("sensorRead").onclick = () => sensorRequest();
+$("sensorCard").ontoggle = () => { if ($("sensorCard").open) sensorRequest(); };
 
 function stopStreams() {
   if (ws) { try { ws.close(); } catch {} ws = null; }
@@ -353,6 +405,12 @@ function startH264Mse() {
 function startLiveStream(mode) {
   currentMode = mode;
   if (showingStill) return;
+  if (mode === "raw-stills") {
+    stopStreams();
+    showView("none");
+    $("streamPill").textContent = "RAW stills · use Instant RAW12";
+    return;
+  }
   if (mode === "h264") startH264Mse();
   else startMjpeg();
 }
@@ -363,20 +421,26 @@ function syncCapabilities(st) {
   const minW = st.min_roi_width || 368;
   const minH = st.min_roi_height || 304;
   const maxExpMs = Math.max(500, Math.floor((st.max_exposure_us || 7692000) / 1000));
-  const maxGain = st.max_gain_db || 48;
+  const maxGain = st.max_gain_db || 48, minGain = st.min_gain_db || 0;
+  const imx585 = st.platform === "rpi5" && st.camera_model === "IMX585";
+  $("sensorCard").classList.toggle("hidden", !imx585);
   const allModes = st.available_stream_modes || ["h264", "mjpeg"];
   // Web preview only exposes hardware compressed modes (H.264 / MJPEG)
   const modes = allModes.filter(m => m === "h264" || m === "mjpeg");
   const bds = st.available_bit_depths || [12, 10];
-  const sig = JSON.stringify([sw, sh, minW, minH, maxExpMs, maxGain, modes, bds]);
+  const sig = JSON.stringify([sw, sh, minW, minH, maxExpMs, maxGain, minGain, imx585, modes, bds]);
   if (sig === capsSig) return;
   capsSig = sig;
 
   $("shotExpMs").max = maxExpMs;
   $("shotGainDb").max = maxGain;
   $("gainDb").max = maxGain;
+  $("gainDb").min = $("shotGainDb").min = minGain;
+  $("gainDb").step = $("shotGainDb").step = imx585 ? 0.3 : 0.5;
+  $("gainSlider").min = Math.round(minGain * 10);
+  $("gainSlider").step = imx585 ? 3 : 1;
   $("gainSlider").max = Math.round(maxGain * 10);
-  $("shotMeta").textContent = `HW range: 0.05–${maxExpMs} ms, 0–${maxGain.toFixed(0)} dB`;
+  $("shotMeta").textContent = `HW range: 0.05–${maxExpMs} ms, ${minGain}–${maxGain.toFixed(0)} dB`;
 
   const modeLabels = {
     h264: "H.264 Hardware",
@@ -431,7 +495,12 @@ function applyStatus(st, syncInputs) {
   }
 
   syncCapabilities(st);
-  if (st.stream_mode !== currentMode) startLiveStream(st.stream_mode);
+  if (st.platform === "rpi5" && st.camera_model === "IMX585") {
+    if (currentMode !== "raw-stills") {
+      stopStreams(); currentMode = "raw-stills";
+      $("streamPill").textContent = "RAW stills · use Instant RAW12";
+    }
+  } else if (st.stream_mode !== currentMode) startLiveStream(st.stream_mode);
 
   if (syncInputs) {
     const expMs = +(st.target_exposure_us / 1000).toFixed(2);

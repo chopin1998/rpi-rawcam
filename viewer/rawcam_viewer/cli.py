@@ -45,8 +45,8 @@ def positive_float(value: str) -> float:
 
 def gain_db(value: str) -> float:
     parsed = float(value)
-    if not 0 <= parsed <= 48:
-        raise argparse.ArgumentTypeError("expected gain from 0 to 48 dB")
+    if not 0 <= parsed <= 72:
+        raise argparse.ArgumentTypeError("expected gain from 0 to 72 dB")
     return parsed
 
 
@@ -56,8 +56,8 @@ def exposure_us(value: str, *, default_unit: str | None = None) -> int:
         raise argparse.ArgumentTypeError("specify a duration with us, ms or s (e.g. 12.5ms)")
     scale = {"us": 1, "ms": 1000, "s": 1_000_000}[unit]
     duration = float(match[1]) * scale
-    if not 10 <= duration <= 10_000_000:
-        raise argparse.ArgumentTypeError("expected an exposure from 10us to 10s")
+    if not 10 <= duration <= 0xffffffff:
+        raise argparse.ArgumentTypeError("expected an exposure in the 32-bit microsecond range (minimum 10us)")
     return round(duration)
 
 
@@ -93,6 +93,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     status = commands.add_parser("status", help="show camera settings and capabilities", allow_abbrev=False)
     status.add_argument("-j", "--json", action="store_true", help="print the complete status as JSON")
 
+    sensor = commands.add_parser("sensor", help="inspect or set IMX585 native V4L2 controls", allow_abbrev=False)
+    sensor.add_argument("name", nargs="?", help="control name (e.g. exposure_lines or test_pattern)")
+    sensor.add_argument("value", nargs="?", type=int, help="integer value to set; omit to read")
     settings = commands.add_parser(
         "set", help="change live camera settings", allow_abbrev=False,
         description="Apply settings in order: format, exposure, gain, frame rate, stream mode.",
@@ -134,7 +137,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     rebuild.add_argument("--upload", action="store_true", help="upload the rebuilt v3 map to the SoC server")
     rebuild.add_argument("--snap-port", type=port_number, default=5602)
 
-    stream = commands.add_parser("stream", help="write the current H.264 or MJPEG stream to stdout", allow_abbrev=False)
+    stream = commands.add_parser("stream", help="write encoded video or framed RAWC data to stdout", allow_abbrev=False)
+    stream.add_argument("--rawc", action="store_true", help="keep each 64-byte RAWC header and payload (all stream modes)")
     stream.add_argument("-n", "--frames", type=positive_int, metavar="N", help="stop after N frames")
     stream.add_argument("--stream-port", type=port_number, default=5601, metavar="PORT", help="stream port (default: 5601)")
 
@@ -179,6 +183,15 @@ def control_command(args: argparse.Namespace) -> None:
     client = ControlClient()
     try:
         status = client.connect(args.host, args.control_port, args.timeout, read_timeout=args.timeout)
+        if args.command == "sensor":
+            request = {"cmd": "get_sensor_controls"}
+            if args.value is not None:
+                request = {"cmd": "set_sensor_control", "name": args.name, "value": args.value}
+            controls = client.send_cmd(request)
+            if args.name is not None and args.name not in controls:
+                raise ValueError(f"unknown sensor control: {args.name}")
+            print(json.dumps(controls if args.name is None else controls[args.name], indent=2))
+            return
         if args.command == "set":
             raw_format = dict(args.roi or {})
             if args.bit_depth is not None:
@@ -194,6 +207,10 @@ def control_command(args: argparse.Namespace) -> None:
                     requests.append((command, {field: value}))
             for command, fields in requests:
                 try:
+                    if command == "set_gain" and not status["min_gain_db"] <= fields["gain_db"] <= status["max_gain_db"]:
+                        raise ValueError("Gain outside the current sensor mode's range")
+                    if command == "set_exposure" and not status["min_exposure_us"] <= fields["exposure_us"] <= status["max_exposure_us"]:
+                        raise ValueError("Exposure outside the current sensor mode's range")
                     status = client.send_cmd({"cmd": command, **fields})
                 except RuntimeError as exc:
                     raise RuntimeError(f"{command}: {exc}") from exc
@@ -227,6 +244,8 @@ def snapshot_command(args: argparse.Namespace) -> None:
     if not frame.header.is_lossless:
         raise ValueError("server returned a preview frame for a lossless capture")
     if correction:
+        if frame.header.readout_label != "SDR":
+            raise ValueError("SDR bad-pixel correction is unavailable for this readout")
         if frame.header.bit_depth != correction.bit_depth:
             raise ValueError("Snapshot RAW bit depth differs from the bad-pixel map")
         frame = correction.apply(frame)
@@ -269,9 +288,10 @@ def stream_command(args: argparse.Namespace) -> None:
     pixel_format = None
     with socket.create_connection((args.host, args.stream_port), timeout=args.timeout) as sock:
         while args.frames is None or count < args.frames:
-            header = FrameHeader.unpack(_recv_exact(sock, HEADER_STRUCT.size))
-            if header.pixel_format not in (PixelFormat.H264, PixelFormat.MJPEG):
-                raise ValueError("camera is not streaming H.264 or MJPEG; check 'rawcam status'")
+            wire_header = _recv_exact(sock, HEADER_STRUCT.size)
+            header = FrameHeader.unpack(wire_header)
+            if not args.rawc and header.pixel_format not in (PixelFormat.H264, PixelFormat.MJPEG):
+                raise ValueError("use --rawc for RAW and preview8 streams, or select H.264/MJPEG")
             if pixel_format is not None and header.pixel_format != pixel_format:
                 raise ValueError("stream format changed during capture")
             if not 0 < header.payload_size <= 32 * 1024 * 1024:
@@ -280,6 +300,8 @@ def stream_command(args: argparse.Namespace) -> None:
             if not count and header.pixel_format == PixelFormat.H264 and not (header.flags & FLAG_KEYFRAME):
                 continue
             pixel_format = header.pixel_format
+            if args.rawc:
+                sys.stdout.buffer.write(wire_header)
             sys.stdout.buffer.write(payload)
             sys.stdout.buffer.flush()
             count += 1
@@ -292,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
             print("rawcam: redirect binary output to a file or pipe", file=sys.stderr)
             return 2
     try:
-        if args.command in ("status", "set"):
+        if args.command in ("status", "set", "sensor"):
             control_command(args)
         elif args.command == "snap":
             snapshot_command(args)

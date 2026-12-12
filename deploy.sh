@@ -13,12 +13,14 @@ INSTALL_SERVICE=1
 SERVICE_ONLY=0
 FORCE_DRIVER=0
 SKIP_APT=0
+IMX585=0
 
 for arg in "$@"; do
     case "$arg" in
         --no-service)   INSTALL_SERVICE=0 ;;
         --service-only) SERVICE_ONLY=1 ;;
         --force-driver) FORCE_DRIVER=1 ;;
+        --imx585)       IMX585=1 ;;
         --skip-apt)     SKIP_APT=1 ;;
         -h|--help)
             cat <<'EOF'
@@ -27,6 +29,7 @@ Usage: ./deploy.sh [options]
   --service-only  (Re)install the systemd user service for an already configured camera
                   May need sudo to enable linger or disable an old system service
   --force-driver  Rebuild and reinstall kernel modules even if already installed
+  --imx585        Set up the TC-IMX585 on Raspberry Pi 5 CAM/DISP1
   --skip-apt      Skip apt-get dependency installation
 EOF
             exit 0
@@ -102,6 +105,59 @@ else
     die "Unsupported board (expected Raspberry Pi or Rockchip RK3399)."
 fi
 echo "=== Detected platform: $PLATFORM (kernel $KVER) ==="
+
+# Build the dedicated mono sensor module against the running Pi kernel.
+if (( IMX585 )) || grep -Fxq 'imx585 11-001a' /sys/class/video4linux/v4l-subdev*/name 2>/dev/null; then
+    grep -azFq 'raspberrypi,5-model-b' /proc/device-tree/compatible || die "--imx585 requires a Raspberry Pi 5 Model B"
+    if (( ! SKIP_APT )); then
+        pkgs=()
+        if ! command -v gcc >/dev/null || ! command -v make >/dev/null; then pkgs+=(build-essential); fi
+        [[ -d /lib/modules/$KVER/build ]] || pkgs+=("linux-headers-$KVER")
+        command -v dtc >/dev/null || pkgs+=(device-tree-compiler)
+        command -v v4l2-ctl >/dev/null || pkgs+=(v4l-utils)
+        if (( ${#pkgs[@]} )); then as_root apt-get update; as_root apt-get install -y "${pkgs[@]}"; fi
+    fi
+    src="$REPO_ROOT/drivers/rpi5"
+    driver_dir=${IMX585_DRIVER_DIR:-"$REPO_ROOT/../imx585m_kernel_driver"}
+    if [[ -f "$driver_dir/imx585m.c" ]]; then
+        module=imx585m
+        module_src=$(cd "$driver_dir" && pwd)
+        board_src="$module_src/boards/rpi5"
+        echo "=== Building standalone imx585m driver from $module_src ==="
+    elif [[ -n ${IMX585_DRIVER_DIR:-} ]]; then
+        die "IMX585_DRIVER_DIR does not contain imx585m.c"
+    else
+        module=rawcam-imx585
+        module_src="$src/module"
+        board_src="$src"
+        echo "WARNING: ../imx585m_kernel_driver not found; falling back to bundled full-frame SDR12 driver (rawcam-imx585)" >&2
+    fi
+    make -C "/lib/modules/$KVER/build" M="$module_src" modules
+    as_root install -D -m 0644 "$module_src/$module.ko" "/lib/modules/$KVER/updates/$module.ko"
+    as_root depmod -a "$KVER"
+    make -C "$REPO_ROOT/server"
+    if systemctl --user is-active --quiet rawcam.service 2>/dev/null; then
+        systemctl --user stop rawcam.service || true
+    fi
+    if (( INSTALL_SERVICE )); then
+        as_root install -d -m 0755 /usr/local/lib/rawcam-imx585
+        as_root install -m 0755 "$board_src/prepare-imx585.sh" /usr/local/lib/rawcam-imx585/
+        as_root install -m 0644 "$board_src/tc-imx585-xclk.dts" /usr/local/lib/rawcam-imx585/
+        as_root install -m 0644 "$src/rawcam-imx585.service" /etc/systemd/system/
+        as_root systemctl daemon-reload
+        as_root systemctl enable rawcam-imx585.service
+        as_root systemctl restart rawcam-imx585.service
+        install_user_service
+    else
+        if [[ -d /usr/local/lib/rawcam-imx585 ]]; then
+            as_root install -m 0755 "$board_src/prepare-imx585.sh" /usr/local/lib/rawcam-imx585/
+            as_root install -m 0644 "$board_src/tc-imx585-xclk.dts" /usr/local/lib/rawcam-imx585/
+        fi
+        as_root "$board_src/prepare-imx585.sh"
+    fi
+    echo "Pi 5 IMX585 ready. Run server/start.sh or connect to the installed user service."
+    exit 0
+fi
 
 # 2. Ensure VEYE driver git submodule is present
 if [[ ! -f "$REPO_ROOT/drivers/veye_raspberrypi_v4l2/driver_source/cam_drv_src/rpi-6.12.y/veye_mvcam.c" ]]; then

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 FRAME_MAGIC = b"RAWC"
 HEADER_STRUCT = struct.Struct("<4sHHIIIIIIQQIIHHHH")
@@ -16,6 +17,7 @@ assert HEADER_STRUCT.size == 64
 
 
 class PixelFormat(IntEnum):
+    Y16_BE = 8      # RP1-CFE pass-through, high byte first
     Y10P = 1        # 10-bit MIPI packed (5 bytes per 4 pixels), lossless
     Y12P = 2        # 12-bit MIPI packed (3 bytes per 2 pixels), lossless
     Y10 = 3         # 10-bit unpacked uint16 LE, lossless
@@ -26,6 +28,9 @@ class PixelFormat(IntEnum):
 
 
 FLAG_LOSSLESS = 1 << 0
+FLAG_HDR = 1 << 4
+FLAG_CCMP = 1 << 5
+FLAG_BINNING = 1 << 6
 FLAG_PREVIEW = 1 << 1
 FLAG_KEYFRAME = 1 << 2
 FLAG_RESTORE_WARNING = 1 << 3
@@ -54,6 +59,16 @@ class FrameHeader:
     @property
     def is_lossless(self) -> bool:
         return bool(self.flags & FLAG_LOSSLESS)
+
+    @property
+    def readout_label(self) -> str:
+        if self.flags & FLAG_CCMP:
+            return "ClearHDR-CCMP"
+        if self.flags & FLAG_HDR:
+            return "ClearHDR"
+        if self.flags & FLAG_BINNING:
+            return "2x2"
+        return "SDR"
 
     @property
     def max_value(self) -> int:
@@ -128,8 +143,11 @@ def unpack_to_u16(frame: FramePacket) -> np.ndarray:
         out[:, 3::4] = (packed[:, :, 3] << 2) | ((b4 >> 6) & 0x03)
         return out
 
+    if fmt == PixelFormat.Y16_BE:
+        return rows[:, : w * 2].view(">u2").astype(np.uint16)
+
     if fmt in (PixelFormat.Y10, PixelFormat.Y12):
-        return rows[:, : w * 2].view(np.uint16).copy()
+        return rows[:, : w * 2].view('<u2').copy()
 
     if fmt == PixelFormat.Y8_PREVIEW:
         return rows[:, :w].astype(np.uint16)
@@ -151,5 +169,18 @@ def save_frame(frame: FramePacket, path: str | Path) -> Path:
     else:
         # Preserve exact 10/12-bit integer values in 16-bit PNG/TIFF (Pillow infers I;16 from uint16)
         img = Image.fromarray(arr)
+    if frame.header.flags & (FLAG_HDR | FLAG_BINNING):
+        h = frame.header
+        desc = json.dumps(dict(readout=h.readout_label, pixel_format=h.pixel_format.name,
+                               exposure_us=h.exposure_us, gain_db=h.gain_db_x10 / 10,
+                               bit_depth=h.bit_depth, flags=h.flags))
+        if suffix == ".png":
+            meta = PngImagePlugin.PngInfo()
+            meta.add_text("Description", desc)
+            img.save(out_path, pnginfo=meta)
+            return out_path
+        if suffix in (".tif", ".tiff"):
+            img.save(out_path, tiffinfo={270: desc})  # TIFF ImageDescription
+            return out_path
     img.save(out_path)
     return out_path

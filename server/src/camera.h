@@ -41,7 +41,7 @@ typedef enum {
 } CameraRecovery;
 
 typedef struct {
-    char     platform[16];     /* "rpi" or "rk3399" */
+    char     platform[16];     /* "rpi", "rpi5" or "rk3399" */
     char     sensor_type[16];  /* "mono" or "bayer" */
     char     camera_model[64];
     char     video_dev[64];
@@ -55,6 +55,7 @@ typedef struct {
     uint32_t sensor_height;
     uint32_t min_roi_width;
     uint32_t min_roi_height;
+    int imx_mode;
     uint32_t format_cap_mask;  /* VEYE REG_FORMAT_CAP bitmask: bit1=10bit, bit2=12bit */
 
     uint16_t bit_depth;        /* 10 or 12 */
@@ -74,7 +75,7 @@ typedef struct {
     uint32_t actual_exposure_us;
 
     char     gain_mode[16];
-    double   max_gain_db;
+    double   min_gain_db, max_gain_db;
     double   target_gain_db;
     double   actual_gain_db;
 
@@ -103,6 +104,7 @@ typedef struct {
 typedef enum {
     CAM_BACKEND_UNICAM = 0,
     CAM_BACKEND_RKISP1 = 1,
+    CAM_BACKEND_RP1_IMX585,
 } CamBackend;
 
 typedef struct {
@@ -114,6 +116,10 @@ typedef struct {
 
 typedef struct {
     CamBackend     backend;
+    uint32_t       rp1_csi_id, rp1_ch_id;
+    double         line_us;
+    double         measured_line_per_pixel;
+    int            vb_min, vb_max, vb_step, exp_margin;
     int            video_fd;
     int            subdev_fd;
     char           media_dev[64];
@@ -185,6 +191,7 @@ bool camera_set_gain(Camera *cam, const char *mode, double gain_db, char *err, s
 bool camera_set_fps(Camera *cam, double target_fps, char *err, size_t err_sz);
 bool camera_set_format(Camera *cam, uint16_t bit_depth, uint32_t roi_x, uint32_t roi_y,
                        uint32_t width, uint32_t height, char *err, size_t err_sz);
+bool camera_native_controls(Camera *cam, const char *name, int value, char *out, size_t out_sz, char *err, size_t err_sz);
 bool camera_set_stream_mode(Camera *cam, const char *mode, char *err, size_t err_sz);
 
 bool camera_wait_next_frame(Camera *cam, uint64_t last_seq, FrameBuffer *out, int timeout_ms);

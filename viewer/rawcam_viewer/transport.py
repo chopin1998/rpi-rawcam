@@ -188,8 +188,13 @@ class ControlClient:
         with self._lock:
             if self._sock is None or self._file is None:
                 raise ConnectionError("Not connected to camera control server")
-            self._sock.sendall(data)
-            line = self._file.readline()
+            try:
+                self._sock.sendall(data)
+                line = self._file.readline()
+            except OSError:
+                # A timed-out buffered readline cannot safely be reused.
+                self._close_locked()
+                raise
             if not line:
                 self._close_locked()
                 raise ConnectionError("Control server closed connection")

@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
+#ifndef IMX585M_CONTROLS_H
+#define IMX585M_CONTROLS_H
+
+#include <linux/v4l2-controls.h>
+
+/* The first two IDs retain compatibility with rawcam's original SDR driver. */
+#define IMX585M_CID_BASE		(V4L2_CID_USER_BASE + 0x2000)
+#define IMX585M_CID_HCG			(IMX585M_CID_BASE + 0x06)
+#define IMX585M_CID_BLACK_LEVEL		(IMX585M_CID_BASE + 0x10)
+#define IMX585M_CID_MODE		(IMX585M_CID_BASE + 0x11)
+#define IMX585M_CID_PATTERN_WIDTH	(IMX585M_CID_BASE + 0x12)
+#define IMX585M_CID_HDR_GAIN		(IMX585M_CID_BASE + 0x13)
+#define IMX585M_CID_HDR_BLEND		(IMX585M_CID_BASE + 0x14)
+#define IMX585M_CID_HDR_LOW		(IMX585M_CID_BASE + 0x15)
+#define IMX585M_CID_HDR_HIGH		(IMX585M_CID_BASE + 0x16)
+#define IMX585M_CID_KNEE1		(IMX585M_CID_BASE + 0x17)
+#define IMX585M_CID_KNEE2		(IMX585M_CID_BASE + 0x18)
+#define IMX585M_CID_SLOPE1		(IMX585M_CID_BASE + 0x19)
+#define IMX585M_CID_SLOPE2		(IMX585M_CID_BASE + 0x1a)
+#define IMX585M_CID_LANES		(IMX585M_CID_BASE + 0x1b)
+#define IMX585M_CID_SYNC		(IMX585M_CID_BASE + 0x1c)
+
+#define IMX585M_CID_CLAMP		(IMX585M_CID_BASE + 0x1d)
+
+/* A write-only button. Stop the receiver before asking for reinitialization. */
+#define IMX585M_CID_REINITIALIZE	(IMX585M_CID_BASE + 0x1e)
+
+enum imx585m_mode_id {
+	IMX585M_SDR12,
+	IMX585M_SDR10,
+	IMX585M_BIN12,
+	IMX585M_HDR16,
+	IMX585M_HDR12_CCMP,
+};
+
+#endif

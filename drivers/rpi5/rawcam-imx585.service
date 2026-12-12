@@ -1,0 +1,11 @@
+[Unit]
+Description=Prepare the TC-IMX585 on Raspberry Pi 5 CAM1 for rawcamd
+After=local-fs.target systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/rawcam-imx585/prepare-imx585.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

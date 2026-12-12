@@ -16,10 +16,14 @@ typedef enum {
     PIXFMT_Y12        = 4, /* 12-bit unpacked uint16 LE, lossless */
     PIXFMT_Y8_PREVIEW = 5, /* 8-bit top-bit preview (lossy display mode) */
     PIXFMT_H264       = 6, /* Hardware H.264 Annex-B access unit (lossy display mode) */
+    PIXFMT_Y16_BE     = 8, /* IMX585 CSI RAW16, MSB first */
     PIXFMT_MJPEG      = 7, /* Hardware JPEG / MJPEG frame (lossy display mode) */
 } PixelFormat;
 
 #define FLAG_LOSSLESS (1u << 0)
+#define FLAG_HDR      (1u << 4)
+#define FLAG_CCMP     (1u << 5)
+#define FLAG_BINNING  (1u << 6)
 #define FLAG_PREVIEW  (1u << 1)
 #define FLAG_KEYFRAME (1u << 2)
 /* Single shot: payload followed by a UTF-8 warning line. Without a frame,

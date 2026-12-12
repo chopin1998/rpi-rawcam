@@ -1,4 +1,6 @@
 #include "camera.h"
+#include "imx585.h"
+#include "imx585m-controls.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -446,7 +448,8 @@ static bool discover_devices(Camera *cam, char *err, size_t err_sz) {
         closedir(d);
     }
     if (!i2c_dev[0]) {
-        snprintf(err, err_sz, "VEYE camera (I2C 0x3b) not found. Load driver first.");
+        if (imx585_discover(cam)) return true;
+        snprintf(err, err_sz, "No VEYE camera or RP1-CFE IMX585 found. Check the camera driver and overlay.");
         return false;
     }
 
@@ -715,6 +718,11 @@ static void rkisp1_disable_selfpath_link(const char *media_dev) {
 
 static bool configure_pipeline_locked(Camera *cam, uint16_t bit_depth, uint32_t roi_x, uint32_t roi_y,
                                       uint32_t width, uint32_t height, char *err, size_t err_sz) {
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) {
+        if (!imx585_layout(cam,cam->status.imx_mode,roi_x,roi_y,width,height,err,err_sz))
+            return false;
+        return imx585_configure(cam, err, err_sz);
+    }
     if (bit_depth != 10 && bit_depth != 12) {
         snprintf(err, err_sz, "bit_depth must be 10 or 12");
         return false;
@@ -840,6 +848,18 @@ static bool configure_pipeline_locked(Camera *cam, uint16_t bit_depth, uint32_t 
 }
 
 static void refresh_hw_telemetry_locked(Camera *cam) {
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) {
+        uint32_t exp, gain, fps;
+        if (imx585_readback(cam, &exp, &gain, &fps)) {
+            cam->status.actual_exposure_us = exp;
+            cam->status.actual_gain_db = gain / 10.0;
+
+            atomic_store(&cam->cached_exp_us, exp);
+            atomic_store(&cam->cached_gain_x10, gain);
+            atomic_store(&cam->cached_fps_x100, fps);
+        }
+        return;
+    }
     uint32_t v = 0;
     if (i2c_ctrl_read_u32(&cam->i2c, REG_EXP_TIME, &v)) {
         cam->status.actual_exposure_us = v;
@@ -864,6 +884,7 @@ static void append_error(char *err, size_t size, const char *message) {
 }
 
 static bool write_gain_locked(Camera *cam, double gain_db) {
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) return imx585_gain(cam, gain_db);
     return i2c_ctrl_write_u32(&cam->i2c, REG_GAIN_MODE, 2) &&
            i2c_ctrl_write_u32(&cam->i2c, REG_MANUAL_GAIN, (uint32_t)llround(gain_db * 10.0));
 }
@@ -890,6 +911,7 @@ static bool lock_reconfiguration(Camera *cam, char *err, size_t err_sz) {
 }
 
 static void probe_timing_caps_locked(Camera *cam) {
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) return;
     /* Dynamically discover sensor's minimum accepted REG_FRAMERATE (0.01 fps)
      * and maximum hardware REG_EXP_TIME (us) while streaming is stopped. */
     uint32_t max_fps_reg = 6000;
@@ -984,6 +1006,7 @@ static void probe_timing_caps_locked(Camera *cam) {
 
 static bool apply_timing_locked(Camera *cam, uint32_t exp_us, double target_fps,
                                 bool *need_restart, char *err, size_t err_sz) {
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) return imx585_timing(cam, exp_us, target_fps, err, err_sz);
     uint32_t max_reg, current_reg;
     if (!i2c_ctrl_read_u32(&cam->i2c, REG_MAX_FRAME_RATE, &max_reg) || max_reg < 10 ||
         !i2c_ctrl_read_u32(&cam->i2c, REG_FRAMERATE, &current_reg) || current_reg == 0) {
@@ -1078,6 +1101,15 @@ static void publish_frame(Camera *cam, const FrameHeader *hdr, const void *data)
     pthread_mutex_unlock(&cam->frame_mu);
 }
 
+static unsigned imx_readout_flags(int mode) {
+    switch (mode) {
+    case IMX585M_HDR16: return FLAG_HDR;
+    case IMX585M_HDR12_CCMP: return FLAG_HDR | FLAG_CCMP;
+    case IMX585M_BIN12: return FLAG_BINNING;
+    default: return 0;
+    }
+}
+
 static void *capture_loop(void *arg) {
     Camera *cam = (Camera *)arg;
     uint64_t fps_frames = 0;
@@ -1115,11 +1147,16 @@ static void *capture_loop(void *arg) {
         uint32_t rx = cam->status.roi_x;
         uint32_t ry = cam->status.roi_y;
         uint16_t bd = cam->status.bit_depth;
+        unsigned sensor_flags=imx_readout_flags(cam->status.imx_mode);
         pthread_mutex_unlock(&cam->ctrl_mu);
 
         const uint64_t seq = atomic_fetch_add(&cam->frame_seq_counter, 1) + 1;
         const bool is_rkisp1 = (cam->backend == CAM_BACKEND_RKISP1);
         const uint32_t max_raw = stride * h;
+        if (cam->backend == CAM_BACKEND_RP1_IMX585 && bytesused < max_raw) {
+            if (!cam_qbuf(cam, buf_idx)) break;
+            continue;
+        }
         const uint32_t raw_payload_size = is_rkisp1 ? (w * h * 2) : (bytesused < max_raw ? bytesused : max_raw);
 
         FrameHeader raw_hdr;
@@ -1133,10 +1170,10 @@ static void *capture_loop(void *arg) {
             raw_hdr.pixel_format = (uint16_t)(bd == 10 ? PIXFMT_Y10 : PIXFMT_Y12);
             raw_hdr.stride = w * 2;
         } else {
-            raw_hdr.pixel_format = (uint16_t)(bd == 10 ? PIXFMT_Y10P : PIXFMT_Y12P);
+            raw_hdr.pixel_format = (uint16_t)(bd == 16 ? PIXFMT_Y16_BE : bd == 10 ? PIXFMT_Y10P : PIXFMT_Y12P);
             raw_hdr.stride = stride;
         }
-        raw_hdr.flags = FLAG_LOSSLESS;
+        raw_hdr.flags = FLAG_LOSSLESS | sensor_flags;
         raw_hdr.width = w;
         raw_hdr.height = h;
         raw_hdr.payload_size = raw_payload_size;
@@ -1178,13 +1215,17 @@ static void *capture_loop(void *arg) {
             /* Uncompressed 8-bit preview */
             FrameHeader hdr = raw_hdr;
             hdr.pixel_format = (uint16_t)PIXFMT_Y8_PREVIEW;
-            hdr.flags = FLAG_PREVIEW;
+            hdr.flags = FLAG_PREVIEW | sensor_flags;
             hdr.stride = w;
             hdr.payload_size = w * h;
             if (bytebuf_reserve(&work_buf, hdr.payload_size)) {
                 work_buf.size = hdr.payload_size;
                 if (is_rkisp1) {
                     extract_rkisp1_be_to_y8_strided(src, stride, work_buf.data, w, w, h, 0);
+                } else if (bd == 16) {
+                    for (unsigned y=0; y<h; ++y)
+                        for (unsigned x=0; x<w; ++x)
+                            work_buf.data[y*w+x]=src[y*stride+2*x];
                 } else if (bd == 10) {
                     extract_y10p_to_y8_strided(src, stride, work_buf.data, w, w, h, 0);
                 } else {
@@ -1272,9 +1313,40 @@ static void *capture_loop(void *arg) {
 /* ---------------- Public API ---------------- */
 
 static uint32_t read_camera_serial(Camera *cam) {
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) return 0;
     uint32_t serial;
     return i2c_ctrl_read_u32(&cam->i2c, REG_SERIAL_NUMBER, &serial) &&
            serial != UINT32_MAX ? serial : 0;
+}
+
+/* Measure one frame interval in sensor lines using CFE timestamps. This module's
+ * observed timing differs from the nominal pixel-rate/hblank calculation. */
+static bool measure_imx585_timing(Camera *cam, char *err, size_t n) {
+    if (!imx585_measurement_setup(cam)) {
+        snprintf(err,n,"IMX585 needs the rawcam-imx585 module and minimum frame timing; run deploy.sh --imx585"); return false;
+    }
+    if (!start_v4l2_locked(cam,err,n)) return false;
+    int64_t first = 0, last = 0;
+    uint32_t seq0 = 0, seq1 = 0;
+    int count = 0;
+    for (int attempt = 0; attempt < 12 && count < 7; ++attempt) {
+        struct pollfd p = {cam->video_fd,POLLIN,0};
+        struct v4l2_buffer b = {.type=V4L2_BUF_TYPE_VIDEO_CAPTURE,.memory=V4L2_MEMORY_MMAP};
+        if (poll(&p,1,1200) <= 0 || xioctl(cam->video_fd, VIDIOC_DQBUF, &b) < 0) break;
+        if (!(b.flags & V4L2_BUF_FLAG_ERROR) && b.bytesused) {
+            last = (int64_t)b.timestamp.tv_sec*1000000 + b.timestamp.tv_usec;
+            seq1 = b.sequence;
+            if (count == 1) { first = last; seq0 = seq1; }
+            ++count;
+        }
+        if (!cam_qbuf(cam,b.index)) break;
+    }
+    stop_v4l2_locked(cam);
+    if (count != 7 || last <= first || seq1 <= seq0 ||
+        !imx585_set_limits(cam,(double)(last-first)/(seq1-seq0)/(cam->status.height+cam->vb_min))) {
+        snprintf(err,n,"Could not measure IMX585 timing from full CFE frames"); return false;
+    }
+    return true;
 }
 
 bool camera_init(Camera *cam, char *err, size_t err_sz) {
@@ -1321,7 +1393,7 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
         cam->video_fd = -1;
         return false;
     }
-    if (!i2c_ctrl_open(&cam->i2c, cam->status.i2c_dev, 0x3b)) {
+    if (cam->backend != CAM_BACKEND_RP1_IMX585 && !i2c_ctrl_open(&cam->i2c, cam->status.i2c_dev, 0x3b)) {
         snprintf(err, err_sz, "Failed to open %s: %s", cam->status.i2c_dev, strerror(errno));
         close(cam->subdev_fd);
         close(cam->video_fd);
@@ -1330,31 +1402,43 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
     }
 
     snprintf(cam->status.sensor_type, sizeof(cam->status.sensor_type), "mono");
-    cam->status.sensor_width = 1944;
-    cam->status.sensor_height = 1096;
-    cam->status.min_roi_width = 368;
-    cam->status.min_roi_height = 304;
-    cam->status.format_cap_mask = 0x6; /* default: RAW10 + RAW12 */
-
-    cam->status.camera_serial = read_camera_serial(cam);
-    uint32_t v = 0;
-    if (i2c_ctrl_read_u32(&cam->i2c, REG_MODEL_NAME, &v) && v == 0x8462) {
-        /* VEYE RAW-MIPI-IMX462M data sheet: analog only through 29.4 dB. */
-        cam->status.analog_gain_max_x10 = 294;
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) {
+        struct v4l2_control hcg = {.id=IMX585M_CID_HCG,.value=0};
+        struct v4l2_control clamp = {.id=IMX585M_CID_CLAMP,.value=1};
+        (void)xioctl(cam->subdev_fd,VIDIOC_S_CTRL,&clamp);
+        /* IMX585 datasheet: 0..30.0 dB analogue gain in 0.3 dB steps (>30 dB is digital). */
+        cam->status.analog_gain_max_x10 = 300;
         cam->status.analog_gain_step_x10 = 3;
-    }
-    if (i2c_ctrl_read_u32(&cam->i2c, REG_FORMAT_CAP, &v) && (v & 0x6u)) {
-        cam->status.format_cap_mask = v;
-    }
-    if (i2c_ctrl_read_u32(&cam->i2c, REG_SENSOR_WIDTH, &v) && v > 0) cam->status.sensor_width = v;
-    if (i2c_ctrl_read_u32(&cam->i2c, REG_SENSOR_HEIGHT, &v) && v > 0) cam->status.sensor_height = v;
-    if (i2c_ctrl_read_u32(&cam->i2c, REG_MIN_ROI_WIDTH, &v) && v >= 64 && v <= cam->status.sensor_width) {
-        cam->status.min_roi_width = v;
-    }
-    if (i2c_ctrl_read_u32(&cam->i2c, REG_MIN_ROI_HEIGHT, &v) && v >= 64 && v <= cam->status.sensor_height) {
-        cam->status.min_roi_height = v;
-    }
+        if (!imx585_layout(cam,IMX585M_SDR12,0,0,0,0,err,err_sz) ||
+            xioctl(cam->subdev_fd,VIDIOC_S_CTRL,&hcg) < 0 ||
+            !imx585_configure(cam,err,err_sz) || !measure_imx585_timing(cam,err,err_sz)) return false;
+    } else {
+        cam->status.sensor_width = 1944;
+        cam->status.sensor_height = 1096;
+        cam->status.min_roi_width = 368;
+        cam->status.min_roi_height = 304;
+        cam->status.format_cap_mask = 0x6; /* default: RAW10 + RAW12 */
 
+        cam->status.camera_serial = read_camera_serial(cam);
+        uint32_t v = 0;
+        if (i2c_ctrl_read_u32(&cam->i2c, REG_MODEL_NAME, &v) && v == 0x8462) {
+            /* VEYE RAW-MIPI-IMX462M data sheet: analog only through 29.4 dB. */
+            cam->status.analog_gain_max_x10 = 294;
+            cam->status.analog_gain_step_x10 = 3;
+        }
+        if (i2c_ctrl_read_u32(&cam->i2c, REG_FORMAT_CAP, &v) && (v & 0x6u)) {
+            cam->status.format_cap_mask = v;
+        }
+        if (i2c_ctrl_read_u32(&cam->i2c, REG_SENSOR_WIDTH, &v) && v > 0) cam->status.sensor_width = v;
+        if (i2c_ctrl_read_u32(&cam->i2c, REG_SENSOR_HEIGHT, &v) && v > 0) cam->status.sensor_height = v;
+        if (i2c_ctrl_read_u32(&cam->i2c, REG_MIN_ROI_WIDTH, &v) && v >= 64 && v <= cam->status.sensor_width) {
+            cam->status.min_roi_width = v;
+        }
+        if (i2c_ctrl_read_u32(&cam->i2c, REG_MIN_ROI_HEIGHT, &v) && v >= 64 && v <= cam->status.sensor_height) {
+            cam->status.min_roi_height = v;
+        }
+
+    }
     cam->status.bit_depth = (cam->status.format_cap_mask & 0x4u) ? 12 : 10;
     cam->status.roi_x = 0;
     cam->status.roi_y = 0;
@@ -1365,7 +1449,11 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
     snprintf(cam->status.gain_mode, sizeof(cam->status.gain_mode), "manual");
     cam->status.target_gain_db = 0.0;
     cam->status.target_fps = 30.0;
-    if (cam->backend == CAM_BACKEND_RKISP1) {
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) {
+        cam->status.target_fps = fmin(30.0, cam->status.sensor_max_fps);
+        strcpy(cam->status.stream_mode,"preview8");
+        atomic_store(&cam->stream_mode_id, 1);
+    } else if (cam->backend == CAM_BACKEND_RKISP1) {
         snprintf(cam->status.stream_mode, sizeof(cam->status.stream_mode), "mjpeg");
         atomic_store(&cam->stream_mode_id, 3);
     } else {
@@ -1373,7 +1461,8 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
         atomic_store(&cam->stream_mode_id, 2);
     }
 
-    if (!configure_pipeline_locked(cam, cam->status.bit_depth, 0, 0,
+    if (cam->backend != CAM_BACKEND_RP1_IMX585 &&
+        !configure_pipeline_locked(cam, cam->status.bit_depth, 0, 0,
                                    cam->status.width, cam->status.height, err, err_sz)) {
         return false;
     }
@@ -1381,7 +1470,7 @@ bool camera_init(Camera *cam, char *err, size_t err_sz) {
     probe_timing_caps_locked(cam);
 
     if (!write_gain_locked(cam, cam->status.target_gain_db)) {
-        snprintf(err, err_sz, "I2C write failed setting initial gain");
+        snprintf(err, err_sz, "Could not set initial camera gain");
         return false;
     }
     if (!apply_timing_locked(cam, cam->status.target_exposure_us, cam->status.target_fps,
@@ -1491,8 +1580,8 @@ bool camera_set_gain(Camera *cam, const char *mode, double gain_db, char *err, s
     double max_g = cam->status.max_gain_db > 0.0 ? cam->status.max_gain_db : 48.0;
     double clamped = clamp_dbl(gain_db, 0.0, max_g);
     bool ok = write_gain_locked(cam, clamped);
-    if (ok) cam->status.target_gain_db = clamped;
-    else snprintf(err, err_sz, "I2C write failed while setting gain");
+    if (ok) cam->status.target_gain_db = cam->backend == CAM_BACKEND_RP1_IMX585 ? lround(clamped/0.3)*0.3 : clamped;
+    else snprintf(err, err_sz, "Could not set camera gain%s", cam->backend == CAM_BACKEND_RP1_IMX585 && errno == ERANGE ? " (HCG requires at least 10.2 dB)" : "");
     refresh_hw_telemetry_locked(cam);
     pthread_mutex_unlock(&cam->ctrl_mu);
     pthread_mutex_unlock(&cam->reconfig_mu);
@@ -1507,9 +1596,74 @@ bool camera_set_fps(Camera *cam, double target_fps, char *err, size_t err_sz) {
     return update_timing(cam, 0, target_fps, err, err_sz);
 }
 
+/* Caller holds reconfig_mu. Stop before taking ctrl_mu since the capture
+ * thread also takes ctrl_mu between buffers. Measure line time per layout. */
+static bool apply_imx_layout(Camera *cam, const CameraStatus *saved, int mode,
+                             unsigned x,unsigned y,unsigned w,unsigned h,char *err,size_t n) {
+    if (!imx585_layout(cam,mode,x,y,w,h,err,n) || !imx585_configure(cam,err,n) ||
+        !measure_imx585_timing(cam,err,n)) return false;
+    double gain=fmax(cam->status.min_gain_db,fmin(saved->target_gain_db,cam->status.max_gain_db));
+    if (!imx585_gain(cam,gain)) { snprintf(err,n,"Could not restore gain"); return false; }
+    cam->status.target_gain_db=gain;
+    if (!imx585_timing(cam,saved->target_exposure_us,saved->target_fps,err,n)) return false;
+    refresh_hw_telemetry_locked(cam);
+    return true;
+}
+
+static bool switch_imx_layout(Camera *cam,int mode,unsigned x,unsigned y,unsigned w,unsigned h,
+                              char *err,size_t n) {
+    CameraStatus saved;
+    camera_get_status(cam,&saved);
+    if (mode < 0 || mode > IMX585M_HDR12_CCMP) { snprintf(err,n,"Unknown readout mode"); return false; }
+    if (mode == saved.imx_mode && ((!w && !h) ||
+        (x==saved.roi_x && y==saved.roi_y && w==saved.width && h==saved.height))) return true;
+    /* Reject a bad ROI without interrupting a running long exposure. */
+    if (w && (mode <= IMX585M_SDR10 ?
+        (w < 1024 || w > 3856 || h < 956 || h > 2180 || x > 3856-w ||
+         y > 2180-h || w%16 || h%4 || x%2 || y%4 || saved.min_roi_width==3856) :
+        (x || y || w!=saved.width || h!=saved.height))) {
+        snprintf(err,n,"Unsupported crop for this readout");
+        return false;
+    }
+    struct v4l2_control blank = {.id=V4L2_CID_HBLANK};
+    bool have_blank=xioctl(cam->subdev_fd,VIDIOC_G_CTRL,&blank)==0;
+    bool live=atomic_load(&cam->running);
+    if (live) camera_stop_capture(cam);
+    pthread_mutex_lock(&cam->ctrl_mu);
+    bool ok=apply_imx_layout(cam,&saved,mode,x,y,w,h,err,n);
+    pthread_mutex_unlock(&cam->ctrl_mu);
+    if (live && ok) ok=camera_start_capture(cam,err,n);
+    if (!ok) {
+        char why[160]={0};
+        pthread_mutex_lock(&cam->ctrl_mu);
+        bool restored=apply_imx_layout(cam,&saved,saved.imx_mode,saved.roi_x,saved.roi_y,
+                                       saved.width,saved.height,why,sizeof(why));
+        if (restored && have_blank)
+            restored=imx585_set_native(cam,"hblank",blank.value,why,sizeof(why)) &&
+                     imx585_timing(cam,saved.target_exposure_us,saved.target_fps,why,sizeof(why));
+        pthread_mutex_unlock(&cam->ctrl_mu);
+        if (restored && live) restored=camera_start_capture(cam,why,sizeof(why));
+        if (!restored) snprintf(err,n,"IMX585 layout rollback failed: %s",why);
+    }
+    return ok;
+}
+
 bool camera_set_format(Camera *cam, uint16_t bit_depth, uint32_t roi_x, uint32_t roi_y,
                        uint32_t width, uint32_t height, char *err, size_t err_sz) {
     if (!lock_reconfiguration(cam, err, err_sz)) return false;
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) {
+        CameraStatus st;
+        camera_get_status(cam,&st);
+        int mode=st.imx_mode;
+        if (st.imx_mode <= IMX585M_SDR10 && bit_depth != st.bit_depth)
+            mode=bit_depth==10 ? IMX585M_SDR10 : IMX585M_SDR12;
+        bool ok=width && height && (bit_depth == st.bit_depth ||
+                   (st.format_cap_mask==6 && (bit_depth==10 || bit_depth==12)));
+        if (ok) ok=switch_imx_layout(cam,mode,roi_x,roi_y,width,height,err,err_sz);
+        else snprintf(err,err_sz,"Unsupported dimensions or bit depth for this readout");
+        pthread_mutex_unlock(&cam->reconfig_mu);
+        return ok;
+    }
     bool was_running = atomic_load(&cam->running);
     if (was_running) camera_stop_capture(cam);
 
@@ -1533,6 +1687,32 @@ bool camera_set_format(Camera *cam, uint16_t bit_depth, uint32_t roi_x, uint32_t
     return ok;
 }
 
+bool camera_native_controls(Camera *cam, const char *name, int value, char *out, size_t out_sz,
+                            char *err, size_t err_sz) {
+    if (cam->backend != CAM_BACKEND_RP1_IMX585) {
+        snprintf(err, err_sz, "Native controls are available on the Pi 5 IMX585 backend only");
+        return false;
+    }
+    if (!lock_reconfiguration(cam, err, err_sz)) return false;
+    if (name && !strcmp(name,"readout_mode")) {
+        if (!switch_imx_layout(cam,value,0,0,0,0,err,err_sz)) {
+            pthread_mutex_unlock(&cam->reconfig_mu);
+            return false;
+        }
+        name=NULL;
+    }
+    pthread_mutex_lock(&cam->ctrl_mu);
+    bool ok = !name || imx585_set_native(cam, name, value, err, err_sz);
+    if (ok) {
+        refresh_hw_telemetry_locked(cam);
+        ok = imx585_native_json(cam, out, out_sz);
+        if (!ok) snprintf(err, err_sz, "Failed to read IMX585 controls");
+    }
+    pthread_mutex_unlock(&cam->ctrl_mu);
+    pthread_mutex_unlock(&cam->reconfig_mu);
+    return ok;
+}
+
 bool camera_set_stream_mode(Camera *cam, const char *mode, char *err, size_t err_sz) {
     int id = -1;
     if (strcmp(mode, "lossless") == 0) id = 0;
@@ -1546,6 +1726,12 @@ bool camera_set_stream_mode(Camera *cam, const char *mode, char *err, size_t err
 
     if (!lock_reconfiguration(cam, err, err_sz)) return false;
     pthread_mutex_lock(&cam->ctrl_mu);
+    if (cam->backend == CAM_BACKEND_RP1_IMX585 && id >= 2) {
+        pthread_mutex_unlock(&cam->ctrl_mu);
+        pthread_mutex_unlock(&cam->reconfig_mu);
+        snprintf(err,err_sz,"Pi 5 supports preview8 and lossless RAW");
+        return false;
+    }
     if (id == 2 && !cam->h264_enc.streaming) {
         if (!h264_enc_open(&cam->h264_enc, cam->status.width, cam->status.height, 8000000, 30, "/dev/video11")) {
             pthread_mutex_unlock(&cam->ctrl_mu);
@@ -1590,7 +1776,14 @@ bool camera_wait_next_frame(Camera *cam, uint64_t last_seq, FrameBuffer *out, in
 }
 
 bool camera_get_latest_raw_frame(Camera *cam, FrameBuffer *out) {
-    struct timespec dl = monotonic_deadline_ms(1500);
+    int timeout_ms = 1500;
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) {
+        pthread_mutex_lock(&cam->ctrl_mu);
+        double period_ms = 1000.0 / fmax(cam->status.effective_fps, 0.0001);
+        timeout_ms = (int)fmax(timeout_ms, ceil(period_ms * 1.25) + 500);
+        pthread_mutex_unlock(&cam->ctrl_mu);
+    }
+    struct timespec dl = monotonic_deadline_ms(timeout_ms);
     pthread_mutex_lock(&cam->raw_mu);
     uint64_t prev = cam->snap_done_seq;
     atomic_store(&cam->snap_req, true);
@@ -1654,28 +1847,34 @@ static bool capture_single_shot(Camera *cam, uint32_t exposure_us, double gain_d
     uint16_t bd = cam->status.bit_depth;
 
     err[0] = '\0';
-    uint32_t max_fps_reg;
-    if (!i2c_ctrl_read_u32(&cam->i2c, REG_MAX_FRAME_RATE, &max_fps_reg) || max_fps_reg < 10) {
-        snprintf(err, err_sz, "I2C frame rate read failed configuring long shot");
-        pthread_mutex_unlock(&cam->ctrl_mu);
-        goto restore;
-    }
-    uint32_t min_fps_reg = cam->min_fps_reg ? cam->min_fps_reg : 13u;
-    if (min_fps_reg > max_fps_reg) min_fps_reg = max_fps_reg;
-    double exp_fps = 980000.0 / (double)exposure_us;
-    uint32_t fps_reg = clamp_u32((uint32_t)floor(exp_fps * 100.0), min_fps_reg, max_fps_reg);
+    bool config_ok;
+    if (cam->backend == CAM_BACKEND_RP1_IMX585) {
+        config_ok = imx585_timing(cam, exposure_us, saved_fps, err, err_sz) &&
+                    write_gain_locked(cam, gain_db);
+    } else {
+        uint32_t max_fps_reg;
+        if (!i2c_ctrl_read_u32(&cam->i2c, REG_MAX_FRAME_RATE, &max_fps_reg) || max_fps_reg < 10) {
+            snprintf(err, err_sz, "I2C frame rate read failed configuring long shot");
+            pthread_mutex_unlock(&cam->ctrl_mu);
+            goto restore;
+        }
+        uint32_t min_fps_reg = cam->min_fps_reg ? cam->min_fps_reg : 13u;
+        if (min_fps_reg > max_fps_reg) min_fps_reg = max_fps_reg;
+        double exp_fps = 980000.0 / (double)exposure_us;
+        uint32_t fps_reg = clamp_u32((uint32_t)floor(exp_fps * 100.0), min_fps_reg, max_fps_reg);
 
-    bool i2c_ok =
-        i2c_ctrl_write_u32(&cam->i2c, REG_EXPOSURE_MODE, 2) &&
-        i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, fps_reg);
-    if (i2c_ok) {
-        usleep(10000);
-        i2c_ok =
-            i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, exposure_us) &&
-            write_gain_locked(cam, gain_db);
+        config_ok =
+            i2c_ctrl_write_u32(&cam->i2c, REG_EXPOSURE_MODE, 2) &&
+            i2c_ctrl_write_u32(&cam->i2c, REG_FRAMERATE, fps_reg);
+        if (config_ok) {
+            usleep(10000);
+            config_ok =
+                i2c_ctrl_write_u32(&cam->i2c, REG_ME_TIME, exposure_us) &&
+                write_gain_locked(cam, gain_db);
+        }
     }
-    if (!i2c_ok) {
-        snprintf(err, err_sz, "I2C write failed configuring long shot");
+    if (!config_ok) {
+        snprintf(err, err_sz, "Camera control failed configuring single shot");
         pthread_mutex_unlock(&cam->ctrl_mu);
         goto restore;
     }
@@ -1711,7 +1910,7 @@ static bool capture_single_shot(Camera *cam, uint32_t exposure_us, double gain_d
         }
         double elapsed_ms = (double)(monotonic_ns() - t_start) / 1e6;
         /* Discard the first dark frame after configuring the sensor. */
-        if ((dark && attempt == 0) ||
+        if (((dark || cam->backend == CAM_BACKEND_RP1_IMX585) && attempt == 0) ||
             (!dark && attempt == 0 && exposure_us >= 500000 && elapsed_ms < (exposure_us / 1000.0) * 0.4)) {
             cam_qbuf(cam, buf_idx);
             t_start = monotonic_ns();
@@ -1722,19 +1921,22 @@ static bool capture_single_shot(Camera *cam, uint32_t exposure_us, double gain_d
         const bool is_rkisp1 = (cam->backend == CAM_BACKEND_RKISP1);
         uint32_t max_raw = stride * h;
         uint32_t required = is_rkisp1 ? (h - 1) * stride + w * 2 : max_raw;
-        if (dark && bytesused < required) {
-            snprintf(err, err_sz, "Incomplete dark RAW frame");
+        if ((dark || cam->backend == CAM_BACKEND_RP1_IMX585) && bytesused < required) {
+            snprintf(err, err_sz, "Incomplete RAW frame");
             break;
         }
         uint32_t payload_size = is_rkisp1 ? (w * h * 2) : (bytesused < max_raw ? bytesused : max_raw);
         uint64_t seq = atomic_fetch_add(&cam->frame_seq_counter, 1) + 1;
 
         uint32_t hw_exp = 0, hw_gain = 0, hw_fps = 0;
-        if (!i2c_ctrl_read_u32(&cam->i2c, REG_EXP_TIME, &hw_exp) ||
-            !i2c_ctrl_read_u32(&cam->i2c, REG_CUR_GAIN, &hw_gain) ||
-            !i2c_ctrl_read_u32(&cam->i2c, REG_FRAMERATE, &hw_fps)) {
+        bool rb_ok = cam->backend == CAM_BACKEND_RP1_IMX585 ?
+            imx585_readback(cam,&hw_exp,&hw_gain,&hw_fps) :
+            (i2c_ctrl_read_u32(&cam->i2c, REG_EXP_TIME, &hw_exp) &&
+             i2c_ctrl_read_u32(&cam->i2c, REG_CUR_GAIN, &hw_gain) &&
+             i2c_ctrl_read_u32(&cam->i2c, REG_FRAMERATE, &hw_fps));
+        if (!rb_ok) {
             cam_qbuf(cam, buf_idx);
-            snprintf(err, err_sz, "I2C readback failed for long-shot exposure/gain metadata");
+            snprintf(err, err_sz, "Failed to read single-shot exposure/gain metadata");
             break;
         }
 
@@ -1760,10 +1962,10 @@ static bool capture_single_shot(Camera *cam, uint32_t exposure_us, double gain_d
             hdr.pixel_format = (uint16_t)(bd == 10 ? PIXFMT_Y10 : PIXFMT_Y12);
             hdr.stride = w * 2;
         } else {
-            hdr.pixel_format = (uint16_t)(bd == 10 ? PIXFMT_Y10P : PIXFMT_Y12P);
+            hdr.pixel_format = (uint16_t)(bd == 16 ? PIXFMT_Y16_BE : bd == 10 ? PIXFMT_Y10P : PIXFMT_Y12P);
             hdr.stride = stride;
         }
-        hdr.flags = FLAG_LOSSLESS;
+        hdr.flags = FLAG_LOSSLESS | imx_readout_flags(cam->status.imx_mode);
         hdr.width = w;
         hdr.height = h;
         hdr.payload_size = payload_size;
@@ -1849,7 +2051,7 @@ void camera_request_reset(Camera *cam) {
 }
 
 static int frame_timeout_ms(const CameraStatus *status) {
-    double fps = clamp_dbl(status->effective_fps, 0.1, 240.0);
+    double fps = clamp_dbl(status->effective_fps, 0.0001, 240.0);
     double period_ms = fmax(1000.0 / fps, status->target_exposure_us / 1000.0);
     return (int)ceil(fmax(4000.0, 3.0 * period_ms + 1000.0));
 }
@@ -1882,7 +2084,7 @@ static const char *restore_capture(Camera *cam, const CameraStatus *saved) {
         ok = false;
     }
     if (ok && !write_gain_locked(cam, saved->target_gain_db)) {
-        snprintf(err, sizeof(err), "I2C write failed restoring gain");
+        snprintf(err, sizeof(err), "Failed to restore camera gain");
         ok = false;
     }
     if (ok) ok = apply_timing_locked(cam, saved->target_exposure_us, saved->target_fps, NULL, err, sizeof(err));
@@ -1929,8 +2131,8 @@ void camera_poll_recovery(Camera *cam) {
 
     const char *error = "Frame stream stalled again after reset. Check the CSI cable and camera power";
     if (retry) {
-        fprintf(stderr, "[recovery] %s. Restarting the VEYE camera.\n", manual ? "Remote reset" : "No frames");
-        error = reboot_sensor(cam);
+        fprintf(stderr, "[recovery] %s. Restarting camera capture.\n", manual ? "Remote reset" : "No frames");
+        error = cam->backend == CAM_BACKEND_RP1_IMX585 ? imx585_reset_stopped(cam) : reboot_sensor(cam);
         if (!error && saved.camera_serial && read_camera_serial(cam) != saved.camera_serial)
             error = "Camera serial changed or could not be read after reset. Restart rawcamd after changing cameras";
         if (!error) error = restore_capture(cam, &saved);
